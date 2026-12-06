@@ -226,10 +226,7 @@ fn region_from_norm(text: &str) -> Option<TargetRegion> {
     if text.starts_with("세종") {
         return Some(TargetRegion::Sejong);
     }
-    CITY_REGIONS.into_iter().find_map(|(target, prov, city)| {
-        text.strip_prefix(prov)
-            .unwrap_or(text)
-            .starts_with(city)
-            .then_some(target)
-    })
+    CITY_REGIONS
+        .into_iter()
+        .find_map(|(target, prov, city)| text.trim_prefix(prov).starts_with(city).then_some(target))
 }

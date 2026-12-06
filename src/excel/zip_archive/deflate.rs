@@ -10,7 +10,7 @@ use crate::diagnostic::{Result, bail, ensure, err, err_src, or_abort, push_vec, 
 use core::{
     array::from_fn,
     iter::{chain, once, repeat_n, zip},
-    mem,
+    mem::{self, DropGuard},
     range::Range,
 };
 use std::{io::Write as IoWrite, process, sync::LazyLock};
@@ -862,7 +862,9 @@ impl DeflateWorkspace {
     fn tokens(&mut self, bytes: &[u8]) -> Result<Option<(Vec<u32>, u32)>> {
         let ws = self;
         ws.prepare_for_input(bytes.len())?;
-        let mut tokens = mem::take(&mut ws.tokens);
+        let mut tokens = DropGuard::new(mem::take(&mut ws.tokens), |buf| {
+            ws.tokens = buf;
+        });
         let bias = ws.position_bias;
         ws.position_bias = u32::try_from(bytes.len())
             .ok()
@@ -887,7 +889,6 @@ impl DeflateWorkspace {
                 while cand != usize::MAX && cand >= min_cand && cand < pos && chain_len < MAX_CHAIN
                 {
                     let Some(rem) = budget.checked_sub(1) else {
-                        ws.tokens = tokens;
                         return Ok(None);
                     };
                     *budget = rem;
@@ -913,7 +914,6 @@ impl DeflateWorkspace {
                                 or_abort(bytes.get(pos.strict_add(len)..pos.strict_add(max_len)));
                             for (&left, &right) in zip(cand_tail, cur_tail) {
                                 let Some(left_b) = budget.checked_sub(1) else {
-                                    ws.tokens = tokens;
                                     return Ok(None);
                                 };
                                 *budget = left_b;
@@ -963,7 +963,10 @@ impl DeflateWorkspace {
                 pos = pos.strict_add(1);
             }
         }
-        Ok(Some((tokens, !crc32_update(u32::MAX, bytes))))
+        Ok(Some((
+            DropGuard::dismiss(tokens),
+            !crc32_update(u32::MAX, bytes),
+        )))
     }
 }
 #[inline]

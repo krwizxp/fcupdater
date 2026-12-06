@@ -9,7 +9,10 @@ repository = "https://github.com/krwizxp/fcupdater"
 keywords = ["excel", "xlsx", "xls", "cli", "sync"]
 categories = ["command-line-utilities", "encoding"]
 [lints.cargo]
-unused_dependencies = "warn"
+pedantic = { level = "warn", priority = -1 }
+style = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+unused_dependencies = "deny"
 [lints.rust]
 absolute_paths_not_starting_with_crate = "deny"
 ambiguous_negative_literals = "deny"

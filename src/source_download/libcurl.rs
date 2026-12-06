@@ -50,7 +50,6 @@ pub(super) struct Client {
 }
 enum CurlSlist {}
 struct EasyHandle(NonNull<Curl>);
-struct HeaderList(Option<NonNull<CurlSlist>>);
 struct ResponseBody {
     bytes: Vec<u8>,
     error: Option<DownloadError>,
@@ -78,16 +77,6 @@ impl Drop for EasyHandle {
         }
     }
 }
-impl Drop for HeaderList {
-    fn drop(&mut self) {
-        if let Some(list) = self.0 {
-            // SAFETY: list is a curl_slist allocated by libcurl and is freed exactly once here.
-            unsafe {
-                curl_slist_free_all(list.as_ptr());
-            }
-        }
-    }
-}
 impl Client {
     pub(super) fn request(
         &mut self,
@@ -112,17 +101,24 @@ impl Client {
             [0_u8; 256],
         );
         let result = (|| {
-            let mut hdr_list = HeaderList(None);
+            let mut hdr_list = DropGuard::new(None::<NonNull<CurlSlist>>, |head| {
+                if let Some(list) = head {
+                    // SAFETY: list is a curl_slist allocated by libcurl and is freed exactly once here.
+                    unsafe {
+                        curl_slist_free_all(list.as_ptr());
+                    }
+                }
+            });
             for (name, val) in req_hdrs.iter() {
                 let hdr = nul_buf(
                     &mut hdr_build,
                     &[name.as_bytes(), b": ", val.as_bytes()],
                     "HTTP header",
                 )?;
-                let cur_ptr = hdr_list.0.map_or(null_mut(), NonNull::as_ptr);
+                let cur_ptr = hdr_list.map_or(null_mut(), NonNull::as_ptr);
                 // SAFETY: hdr is a valid NUL-terminated string and cur_ptr is null or a libcurl list.
                 let next_ptr = unsafe { curl_slist_append(cur_ptr, hdr.as_ptr()) };
-                hdr_list.0 = Some(NonNull::new(next_ptr).ok_or("curl_slist_append 실패")?);
+                *hdr_list = Some(NonNull::new(next_ptr).ok_or("curl_slist_append 실패")?);
             }
             let url = nul_buf(
                 &mut url_buf,
@@ -150,7 +146,7 @@ impl Client {
                         curl_easy_reset(reset_handle.0.as_ptr());
                     }
                 });
-                let list_ptr = hdr_list.0.map_or(null_mut(), NonNull::as_ptr);
+                let list_ptr = hdr_list.map_or(null_mut(), NonNull::as_ptr);
                 for (opt, ptr) in [
                     (10_002, url.as_ptr().cast::<c_void>()),
                     (10_023, list_ptr.cast::<c_void>()),
