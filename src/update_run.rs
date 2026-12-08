@@ -117,6 +117,7 @@ impl UpdateRun<'_> {
         let mut book = StdWorkbook::from_container(XlsxContainer::from_validated_file(
             master_file,
             self.master_path,
+            true,
         )?)?;
         let update = MasterSheetUpdater {
             source_index: &loaded.index,

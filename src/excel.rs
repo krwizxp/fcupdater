@@ -90,6 +90,12 @@ struct ArchiveFingerprint {
 struct PackagePart {
     bytes: Vec<u8>,
     name: &'static str,
+    raw: Option<RawZipEntry>,
+}
+struct RawZipEntry {
+    compressed: Vec<u8>,
+    crc32: u32,
+    uncompressed_len: usize,
 }
 fn canonical_excel_fragment(source: &str) -> Result<String> {
     let trimmed = source.trim_suffix('\n');
@@ -104,6 +110,16 @@ fn copy_text(text: &str) -> Result<String> {
     let mut out = str_cap(text.len(), "텍스트 복사")?;
     out.push_str(text);
     Ok(out)
+}
+fn matches_canonical_excel_fragment(bytes: &[u8], source: &str) -> bool {
+    let trimmed = source.trim_suffix('\n');
+    let Some((first_line, remainder)) = trimmed.split_once('\n') else {
+        return bytes == trimmed.as_bytes();
+    };
+    bytes
+        .strip_prefix(first_line.as_bytes())
+        .and_then(|tail| tail.strip_prefix(b"\r\n"))
+        == Some(remainder.as_bytes())
 }
 fn read_le_chunk<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
     bytes.get(offset..)?.first_chunk::<N>().copied()

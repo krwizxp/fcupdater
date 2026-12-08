@@ -275,6 +275,9 @@ impl<'xml> XmlScanner<'xml> {
         }
         None
     }
+    pub(super) fn rest(&self) -> &'xml str {
+        or_abort(self.xml.get(self.cursor..))
+    }
     pub(super) fn skip_to(&mut self, cursor: usize) {
         self.cursor = cursor.min(self.xml.len());
     }

@@ -1,5 +1,6 @@
 use super::{
-    ArchiveFingerprint, MAX_XLSX_PART_BYTES, PackagePart, PartRole, XLSX_PARTS, read_le_chunk,
+    ArchiveFingerprint, MAX_XLSX_PART_BYTES, PackagePart, PartRole, RawZipEntry, XLSX_PARTS,
+    read_le_chunk,
 };
 use crate::diagnostic::{
     AppError, Result, bail_fmt, ensure, ensure_fmt, err, err_src, fmt_err, or_abort, path_err,
@@ -121,7 +122,7 @@ pub(super) struct ZipOut<'part, 'path>(
     pub &'part [PackagePart],
     #[cfg(any(target_os = "linux", target_os = "macos"))] pub Permissions,
 );
-pub(super) struct ZipPkg<'path>(pub File, pub &'path Path);
+pub(super) struct ZipPkg<'path>(pub File, pub &'path Path, pub bool);
 struct ZipCentralDirectory<'bytes> {
     bytes: &'bytes [u8],
     cursor: usize,
@@ -154,43 +155,77 @@ impl StreamingZipWriter<'_> {
                 self.archive_path.display(),
                 part.name
             );
-            let Some(plan) = self.deflate_workspace.plan(&part.bytes)? else {
-                bail_fmt!("고정 XLSX part 압축 한도 초과: {}", part.name);
+            let uncomp_u32 = to_u32(uncomp, "ZIP 원본 크기")?;
+            let local_off = to_u32(self.bytes_written, "ZIP offset")?;
+            let (comp_u32, crc32) = if let Some(raw) = part
+                .raw
+                .as_ref()
+                .filter(|entry| entry.uncompressed_len == uncomp)
+            {
+                let comp = raw.compressed.len();
+                let comp_u32 = to_u32(comp, "ZIP 압축 크기")?;
+                let crc32 = raw.crc32;
+                let hdr_len = LFH_LEN
+                    .checked_add(part.name.len())
+                    .ok_or("ZIP local header 길이 계산 실패")?;
+                self.ensure_output_limit(
+                    hdr_len
+                        .checked_add(comp)
+                        .ok_or("ZIP entry 출력 크기 계산 실패")?,
+                    "ZIP entry 출력 크기",
+                )?;
+                self.prepare_header_buffer(hdr_len, "ZIP local header")?;
+                self.header_buffer.extend_from_slice(&LFH_SIG.to_le_bytes());
+                append_common_zip_fields(
+                    &mut self.header_buffer,
+                    crc32,
+                    comp_u32,
+                    uncomp_u32,
+                    part.name.len(),
+                )?;
+                self.header_buffer.extend_from_slice(part.name.as_bytes());
+                self.write_header_buffer("xlsx local header 쓰기 실패")?;
+                IoWrite::write_all(&mut self.file, &raw.compressed).map_err(|src| {
+                    path_err("xlsx raw 압축 데이터 쓰기 실패", self.archive_path, src)
+                })?;
+                self.bytes_written = self.bytes_written.strict_add(comp);
+                (comp_u32, crc32)
+            } else {
+                let Some(plan) = self.deflate_workspace.plan(&part.bytes)? else {
+                    bail_fmt!("고정 XLSX part 압축 한도 초과: {}", part.name);
+                };
+                let comp = plan.len();
+                let comp_u32 = to_u32(comp, "ZIP 압축 크기")?;
+                let crc32 = plan.crc32();
+                let hdr_len = LFH_LEN
+                    .checked_add(part.name.len())
+                    .ok_or("ZIP local header 길이 계산 실패")?;
+                self.ensure_output_limit(
+                    hdr_len
+                        .checked_add(comp)
+                        .ok_or("ZIP entry 출력 크기 계산 실패")?,
+                    "ZIP entry 출력 크기",
+                )?;
+                self.prepare_header_buffer(hdr_len, "ZIP local header")?;
+                self.header_buffer.extend_from_slice(&LFH_SIG.to_le_bytes());
+                append_common_zip_fields(
+                    &mut self.header_buffer,
+                    crc32,
+                    comp_u32,
+                    uncomp_u32,
+                    part.name.len(),
+                )?;
+                self.header_buffer.extend_from_slice(part.name.as_bytes());
+                self.write_header_buffer("xlsx local header 쓰기 실패")?;
+                let actual = plan.write_to(&mut self.file)?;
+                ensure_fmt!(
+                    actual == comp,
+                    "ZIP deflate 크기 불일치: expected={comp}, actual={actual}"
+                );
+                self.bytes_written = self.bytes_written.strict_add(comp);
+                self.deflate_workspace.recycle(plan);
+                (comp_u32, crc32)
             };
-            let comp = plan.len();
-            let (comp_u32, uncomp_u32, local_off) = (
-                to_u32(comp, "ZIP 압축 크기")?,
-                to_u32(uncomp, "ZIP 원본 크기")?,
-                to_u32(self.bytes_written, "ZIP offset")?,
-            );
-            let crc32 = plan.crc32();
-            let hdr_len = LFH_LEN
-                .checked_add(part.name.len())
-                .ok_or("ZIP local header 길이 계산 실패")?;
-            self.ensure_output_limit(
-                hdr_len
-                    .checked_add(comp)
-                    .ok_or("ZIP entry 출력 크기 계산 실패")?,
-                "ZIP entry 출력 크기",
-            )?;
-            self.prepare_header_buffer(hdr_len, "ZIP local header")?;
-            self.header_buffer.extend_from_slice(&LFH_SIG.to_le_bytes());
-            append_common_zip_fields(
-                &mut self.header_buffer,
-                crc32,
-                comp_u32,
-                uncomp_u32,
-                part.name.len(),
-            )?;
-            self.header_buffer.extend_from_slice(part.name.as_bytes());
-            self.write_header_buffer("xlsx local header 쓰기 실패")?;
-            let actual = plan.write_to(&mut self.file)?;
-            ensure_fmt!(
-                actual == comp,
-                "ZIP deflate 크기 불일치: expected={comp}, actual={actual}"
-            );
-            self.bytes_written = self.bytes_written.strict_add(comp);
-            self.deflate_workspace.recycle(plan);
             entries.push((comp_u32, crc32, local_off, part, uncomp_u32));
         }
         let cd_off = to_u32(self.bytes_written, "ZIP 중앙 디렉터리 offset")?;
@@ -269,7 +304,8 @@ impl ZipEntry<'_> {
         bytes_offset: usize,
         expected_len: usize,
         expected_local_offset: usize,
-    ) -> Result<(Vec<u8>, usize)> {
+        retain_raw: bool,
+    ) -> Result<(Vec<u8>, Option<RawZipEntry>, usize)> {
         let local_offset = self.local_header_offset as usize;
         ensure_fmt!(
             local_offset == expected_local_offset,
@@ -359,8 +395,20 @@ impl ZipEntry<'_> {
                 .checked_add(desc_len)
                 .ok_or("ZIP local record 끝 계산 실패")?
         };
-        let (output, output_crc) = if self.method == METHOD_DEFLATE {
-            deflate::Inflater(compressed, expected_len).inflate()?
+        let (output, output_crc, raw) = if self.method == METHOD_DEFLATE {
+            let (inflated, crc) = deflate::Inflater(compressed, expected_len).inflate()?;
+            let retained = if retain_raw && self.flags == EXCEL_FLAGS {
+                let mut raw_bytes = vec_cap(comp_len, "ZIP raw 압축 데이터")?;
+                raw_bytes.extend_from_slice(compressed);
+                Some(RawZipEntry {
+                    compressed: raw_bytes,
+                    crc32: self.crc32,
+                    uncompressed_len: expected_len,
+                })
+            } else {
+                None
+            };
+            (inflated, crc, retained)
         } else {
             if comp_len != expected_len {
                 return Err(mismatch("ZIP stored entry 크기 불일치"));
@@ -368,7 +416,7 @@ impl ZipEntry<'_> {
             let crc = !crc32_update(u32::MAX, compressed);
             bytes.copy_within(data_start..data_end, 0);
             bytes.truncate(comp_len);
-            (mem::take(bytes), crc)
+            (mem::take(bytes), crc, None)
         };
         if output.len() != expected_len {
             return Err(mismatch("ZIP 해제 크기 불일치"));
@@ -378,6 +426,7 @@ impl ZipEntry<'_> {
         }
         Ok((
             output,
+            raw,
             bytes_offset
                 .checked_add(local_end)
                 .ok_or("ZIP local record 절대 끝 계산 실패")?,
@@ -464,7 +513,7 @@ impl ZipOut<'_, '_> {
 }
 impl ZipPkg<'_> {
     pub(super) fn read(self) -> Result<(ArchiveFingerprint, Vec<PackagePart>)> {
-        let (mut archive_file, archive_path) = (self.0, self.1);
+        let (mut archive_file, archive_path, retain_raw) = (self.0, self.1, self.2);
         let archive_len = archive_file_len(&archive_file, archive_path)?;
         ensure(archive_len >= EOCD_LEN, "ZIP 파일이 너무 짧습니다.")?;
         let tail_start = archive_len.saturating_sub(EOCD_LEN.strict_add(0xffff));
@@ -591,12 +640,18 @@ impl ZipPkg<'_> {
                 &mut rec_bytes,
             )?;
             archive_crc = crc32_update(archive_crc, &rec_bytes);
-            let (bytes, local_end) =
-                entry.data(&mut rec_bytes, local_off, exp_len, exp_local_off)?;
+            let (bytes, raw, local_end) = entry.data(
+                &mut rec_bytes,
+                local_off,
+                exp_len,
+                exp_local_off,
+                retain_raw,
+            )?;
             exp_local_off = local_end;
             parts.push(PackagePart {
                 bytes,
                 name: or_abort(XLSX_PARTS.get(part_idx)).0,
+                raw,
             });
         }
         ensure(
