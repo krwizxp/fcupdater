@@ -1,7 +1,7 @@
 use super::{
     ArchiveFingerprint, CALC_CHAIN_PATH, CHANGE_LOG_SHEET_NAME, CanonicalStyleMap,
-    MASTER_SHEET_NAME, PackagePart, PartRole, SPREADSHEETML_NAMESPACE, SaveVerification,
-    XLSX_PARTS, canonical_excel_fragment,
+    MASTER_SHEET_NAME, PackagePart, PartRole, RawZipEntry, SPREADSHEETML_NAMESPACE,
+    SaveVerification, XLSX_PARTS, canonical_excel_fragment, matches_canonical_excel_fragment,
     xml::{
         MAX_XML_NESTING_DEPTH, XmlAttrScanner, XmlScanner, XmlTag, decode_xml_entities,
         xml_misc_only,
@@ -151,6 +151,7 @@ const CORE_PROPS: [&str; 9] = [
 ];
 type RelSpec = (Option<&'static str>, &'static str, &'static str);
 type PackageParts = [Option<Vec<u8>>; XLSX_PARTS.len()];
+type SourceRawParts = [Option<RawZipEntry>; XLSX_PARTS.len()];
 #[derive(Debug)]
 struct ReplaceFailure {
     replace: io::Error,
@@ -193,6 +194,7 @@ pub(crate) struct XlsxContainer {
     source_identity: FileIdentity,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     source_permissions: fs::Permissions,
+    source_raw: SourceRawParts,
 }
 struct ReservedTempArchive {
     file: Option<fs::File>,
@@ -228,7 +230,7 @@ impl ReservedTempArchive {
             .map_err(|src| path_err("저장 검증 seek 실패", path, src))?;
         let container = validate_open_file(handle)
             .map_err(|src| path_err("xlsx 검증 실패", path, src))
-            .and_then(|file| XlsxContainer::from_validated_file(file, path))
+            .and_then(|file| XlsxContainer::from_validated_file(file, path, false))
             .map_err(|src| path_err("저장 검증 ZIP 점검 실패", path, src))?;
         super::writer::Workbook::from_container(container)
             .map(|_| ())
@@ -497,13 +499,15 @@ impl TempArchivePromotion<'_> {
     }
 }
 impl XlsxContainer {
-    pub(super) fn ensure_supported_workbook(&mut self) -> Result<()> {
-        let wb_text = self.take_text("xl/workbook.xml")?;
+    pub(super) fn discard_source_xml(&mut self, name: &str) {
+        *or_abort(self.parts.get_mut(part_index(name))) = None;
+    }
+    pub(super) fn ensure_supported_workbook(&self) -> Result<()> {
+        let wb_xml = self.text("xl/workbook.xml")?;
         let root =
-            validate_spreadsheet_xml_document(&wb_text, "workbook", "workbook.xml", true, None)?;
+            validate_spreadsheet_xml_document(wb_xml, "workbook", "workbook.xml", true, None)?;
         (required_xml_attr(root.raw, "xmlns:r", "workbook.xml")?.as_ref() == OFFICE_DOC_REL_NS)
             .ok_or("workbook.xml xmlns:r 오류")?;
-        let wb_xml = wb_text.as_str();
         let mut sc = XmlScanner::new(wb_xml);
         sc.skip_to(root.end.strict_add(1));
         let (mut forbidden, mut empty_prot) = (None, false);
@@ -533,7 +537,7 @@ impl XlsxContainer {
         if let Some((_, msg)) = forbidden {
             return Err(err(msg));
         }
-        self.take_workbook_dependencies(wb_xml)?;
+        self.validate_workbook_dependencies(wb_xml)?;
         let mut pr_sc = XmlScanner::new(wb_xml);
         if let Some(props) = pr_sc.next_element_named("workbookPr")? {
             ensure(
@@ -563,26 +567,29 @@ impl XlsxContainer {
     pub(crate) fn from_validated_file(
         source_file: ValidatedFile,
         source_xlsx: &Path,
+        retain_raw: bool,
     ) -> Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let source_permissions = source_file.permissions;
         let source_identity = source_file.identity;
-        let (source_fingerprint, source_parts) = ZipPkg(source_file.file, source_xlsx).read()?;
+        let (source_fingerprint, source_parts) =
+            ZipPkg(source_file.file, source_xlsx, retain_raw).read()?;
         let mut parts: PackageParts = array::repeat(None);
-        for PackagePart { bytes, name } in source_parts {
-            if or_abort(parts.get_mut(part_index(name)))
-                .replace(bytes)
-                .is_some()
-            {
+        let mut source_raw: SourceRawParts = [const { None }; XLSX_PARTS.len()];
+        for PackagePart { bytes, name, raw } in source_parts {
+            let idx = part_index(name);
+            if or_abort(parts.get_mut(idx)).replace(bytes).is_some() {
                 process::abort();
             }
+            *or_abort(source_raw.get_mut(idx)) = raw;
         }
-        let mut container = Self {
+        let container = Self {
             parts,
             source_fingerprint,
             source_identity,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             source_permissions,
+            source_raw,
         };
         container.validate_content_types()?;
         let mut root_ids = [const { None }; ROOT_RELS.len()];
@@ -610,8 +617,6 @@ impl XlsxContainer {
                 "custom.xml",
             )?;
         }
-        container.part_mut("[Content_Types].xml").clear();
-        container.part_mut("_rels/.rels").clear();
         Ok(container)
     }
     fn has_part(&self, name: &str) -> bool {
@@ -621,74 +626,78 @@ impl XlsxContainer {
     }
     pub(super) fn package_prepare_excel_output(&mut self) -> Result<CanonicalStyleMap> {
         let (input_styles, canonical_styles) = self.prepare_style_map()?;
-        let source_core = self.part_mut("docProps/core.xml");
-        let core_in =
-            str::from_utf8(source_core).map_err(|src| err_src("core.xml UTF-8 실패", src))?;
-        let mut core_xml = str_cap(core_in.len().strict_add(1), "core.xml")?;
-        core_xml.push_str(concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
-            "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
-        ));
-        let mut core_vals = [None; CORE_PROPS.len()];
-        let (mut core_sc, core_root) = scan_xml_root(core_in, "cp:coreProperties", "core.xml")?;
-        while let Some(el) = core_sc.next_direct_element_until(&core_root, "core.xml")? {
-            if let Some((&qual, slot)) = CORE_PROPS
-                .iter()
-                .zip(&mut core_vals)
-                .find(|&(&nm, _)| el.opening.name == nm)
-            {
-                ensure_fmt!(slot.is_none(), "core.xml {qual} 중복");
-                ensure_fmt!(!el.body.contains('<'), "core.xml {qual} 본문 오류");
-                decode_xml_entities(el.body)
-                    .map_err(|src| fmt_src!(src, "core.xml {qual} 본문 오류"))?;
-                *slot = Some(el.body);
+        let core_bytes = {
+            let core_in = self.text("docProps/core.xml")?;
+            let mut core_xml = str_cap(core_in.len().strict_add(1), "core.xml")?;
+            core_xml.push_str(concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
+                "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+            ));
+            let mut core_vals = [None; CORE_PROPS.len()];
+            let (mut core_sc, core_root) = scan_xml_root(core_in, "cp:coreProperties", "core.xml")?;
+            while let Some(el) = core_sc.next_direct_element_until(&core_root, "core.xml")? {
+                if let Some((&qual, slot)) = CORE_PROPS
+                    .iter()
+                    .zip(&mut core_vals)
+                    .find(|&(&nm, _)| el.opening.name == nm)
+                {
+                    ensure_fmt!(slot.is_none(), "core.xml {qual} 중복");
+                    ensure_fmt!(!el.body.contains('<'), "core.xml {qual} 본문 오류");
+                    decode_xml_entities(el.body)
+                        .map_err(|src| fmt_src!(src, "core.xml {qual} 본문 오류"))?;
+                    *slot = Some(el.body);
+                }
             }
-        }
-        for (name, val) in CORE_PROPS.into_iter().zip(core_vals) {
-            if let Some(body) = val {
-                let extra = if name.starts_with("dcterms:") {
-                    " xsi:type=\"dcterms:W3CDTF\""
-                } else {
-                    ""
-                };
-                core_xml.extend(["<", name, extra, ">", body, "</", name, ">"]);
+            for (name, val) in CORE_PROPS.into_iter().zip(core_vals) {
+                if let Some(body) = val {
+                    let extra = if name.starts_with("dcterms:") {
+                        " xsi:type=\"dcterms:W3CDTF\""
+                    } else {
+                        ""
+                    };
+                    core_xml.extend(["<", name, extra, ">", body, "</", name, ">"]);
+                }
             }
-        }
-        core_xml.push_str("</cp:coreProperties>");
-        *source_core = core_xml.into_bytes();
-        let source_app = self.part_mut("docProps/app.xml");
-        let app_in =
-            str::from_utf8(source_app).map_err(|src| err_src("app.xml UTF-8 실패", src))?;
-        let (mut app_sc, app_root) = scan_xml_root(app_in, "Properties", "app.xml")?;
-        let mut total_time = None;
-        while let Some(el) = app_sc.next_direct_element_until(&app_root, "app.xml")? {
-            ensure(
-                el.opening.name != "TotalTime" || total_time.replace(el.body).is_none(),
-                "TotalTime 중복",
+            core_xml.push_str("</cp:coreProperties>");
+            core_xml.into_bytes()
+        };
+        self.replace_part("docProps/core.xml", core_bytes)?;
+        let app_bytes = {
+            let app_in = self.text("docProps/app.xml")?;
+            let (mut app_sc, app_root) = scan_xml_root(app_in, "Properties", "app.xml")?;
+            let mut total_time = None;
+            while let Some(el) = app_sc.next_direct_element_until(&app_root, "app.xml")? {
+                ensure(
+                    el.opening.name != "TotalTime" || total_time.replace(el.body).is_none(),
+                    "TotalTime 중복",
+                )?;
+            }
+            let mut app_xml = str_cap(
+                960_usize.strict_add(total_time.map_or(0, str::len)),
+                "app.xml",
             )?;
-        }
-        let mut app_xml = str_cap(
-            960_usize.strict_add(total_time.map_or(0, str::len)),
-            "app.xml",
-        )?;
-        app_xml.push_str(concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
-            "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">",
-        ));
-        if let Some(body) = total_time {
-            let val = decode_xml_entities(body)?
-                .trim_matches([' ', '\t', '\r', '\n'])
-                .parse::<i32>()
-                .map_err(|src| err_src("TotalTime 해석 실패", src))?;
-            ensure(val >= 0_i32, "TotalTime 음수 불가")?;
-            app_xml.extend(["<TotalTime>", body, "</TotalTime>"]);
-        }
-        app_xml.extend(["<Application>", crate::APP_NAME, "</Application><HeadingPairs><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>워크시트</vt:lpstr></vt:variant><vt:variant><vt:i4>2</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>유류비</vt:lpstr><vt:lpstr>변경내역</vt:lpstr></vt:vector></TitlesOfParts></Properties>"]);
-        *source_app = app_xml.into_bytes();
+            app_xml.push_str(concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
+                "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">",
+            ));
+            if let Some(body) = total_time {
+                let val = decode_xml_entities(body)?
+                    .trim_matches([' ', '\t', '\r', '\n'])
+                    .parse::<i32>()
+                    .map_err(|src| err_src("TotalTime 해석 실패", src))?;
+                ensure(val >= 0_i32, "TotalTime 음수 불가")?;
+                app_xml.extend(["<TotalTime>", body, "</TotalTime>"]);
+            }
+            app_xml.extend(["<Application>", crate::APP_NAME, "</Application><HeadingPairs><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>워크시트</vt:lpstr></vt:variant><vt:variant><vt:i4>2</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>유류비</vt:lpstr><vt:lpstr>변경내역</vt:lpstr></vt:vector></TitlesOfParts></Properties>"]);
+            app_xml.into_bytes()
+        };
+        self.replace_part("docProps/app.xml", app_bytes)?;
         for (idx, (name, role, _)) in XLSX_PARTS.into_iter().enumerate() {
             let slot = or_abort(self.parts.get_mut(idx));
+            let raw_slot = or_abort(self.source_raw.get_mut(idx));
             if role == PartRole::InputOnly {
                 *slot = None;
+                *raw_slot = None;
                 continue;
             }
             let canon = match name {
@@ -700,32 +709,24 @@ impl XlsxContainer {
                 _ => None,
             };
             match canon {
-                Some(xml) => *slot = Some(canonical_excel_fragment(xml)?.into_bytes()),
+                Some(xml) => {
+                    if slot
+                        .as_deref()
+                        .is_none_or(|cur| !matches_canonical_excel_fragment(cur, xml))
+                    {
+                        *slot = Some(canonical_excel_fragment(xml)?.into_bytes());
+                        *raw_slot = None;
+                    }
+                }
                 None if slot.is_none() => process::abort(),
                 None => {}
             }
         }
         Ok(input_styles)
     }
-    fn part_mut(&mut self, name: &str) -> &mut Vec<u8> {
-        or_abort(
-            self.parts
-                .get_mut(part_index(name))
-                .and_then(Option::as_mut),
-        )
-    }
     fn prepare_style_map(&self) -> Result<(CanonicalStyleMap, bool)> {
         let src_styles = self.text("xl/styles.xml")?;
-        if EXCEL_STYLES_XML
-            .trim_suffix('\n')
-            .split_once('\n')
-            .is_some_and(|(decl, sheet)| {
-                src_styles
-                    .strip_prefix(decl)
-                    .and_then(|tail| tail.strip_prefix("\r\n"))
-                    == Some(sheet)
-            })
-        {
+        if matches_canonical_excel_fragment(src_styles.as_bytes(), EXCEL_STYLES_XML) {
             let mut mapping = vec_cap(27, "style mapping")?;
             mapping.extend((0..27_u32).map(Some));
             return Ok((mapping, true));
@@ -847,14 +848,37 @@ impl XlsxContainer {
         }
         Ok((mapping, false))
     }
-    pub(super) fn put_text(&mut self, name: &str, content: String) {
-        *self.part_mut(name) = content.into_bytes();
+    pub(super) fn put_text(&mut self, name: &str, content: String) -> Result<()> {
+        self.replace_part(name, content.into_bytes())
+    }
+    fn replace_part(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
+        let idx = part_index(name);
+        let slot = or_abort(self.parts.get_mut(idx));
+        if slot.as_deref() == Some(bytes.as_slice()) {
+            return Ok(());
+        }
+        let raw = or_abort(self.source_raw.get_mut(idx));
+        if let Some(entry) = raw.as_ref()
+            && (slot.is_some() || !entry.matches(&bytes)?)
+        {
+            *raw = None;
+        }
+        *slot = Some(bytes);
+        Ok(())
     }
     pub(super) fn save(mut self, target_xlsx: &Path, verification: SaveVerification) -> Result<()> {
         let mut archive_parts = vec_cap(XLSX_PARTS.len(), "package part 목록")?;
-        for ((name, _, _), slot) in XLSX_PARTS.into_iter().zip(&mut self.parts) {
+        for (((name, _, _), slot), raw_slot) in XLSX_PARTS
+            .into_iter()
+            .zip(&mut self.parts)
+            .zip(&mut self.source_raw)
+        {
             if let Some(bytes) = slot.take() {
-                archive_parts.push(PackagePart { bytes, name });
+                archive_parts.push(PackagePart {
+                    bytes,
+                    name,
+                    raw: raw_slot.take(),
+                });
             }
         }
         let parent = target_xlsx
@@ -915,6 +939,7 @@ impl XlsxContainer {
                 self.source_permissions,
             )
             .create()?;
+            drop(archive_parts);
             match verification {
                 SaveVerification::Skip => {}
                 SaveVerification::Verify => tmp_archive.verify_saved_archive()?,
@@ -943,124 +968,9 @@ impl XlsxContainer {
         }
         Err(source)
     }
-    pub(super) fn take_shared_strings_text(&mut self) -> Result<String> {
-        let xml = self.take_text("xl/sharedStrings.xml")?;
-        validate_spreadsheet_xml_document(&xml, "sst", "sharedStrings.xml", false, None)?;
-        Ok(xml)
-    }
-    fn take_text(&mut self, name: &str) -> Result<String> {
-        String::from_utf8(mem::take(self.part_mut(name)))
-            .map_err(|src| fmt_src!(src, "xlsx part UTF-8 실패: {name}"))
-    }
-    fn take_workbook_dependencies(&mut self, workbook_xml: &str) -> Result<()> {
-        let wb_rels = self.take_text("xl/_rels/workbook.xml.rels")?;
-        let mut rel_ids = [const { None }; WB_RELS.len()];
-        validate_relationship_set(&wb_rels, "workbook.xml.rels", &WB_RELS, &mut rel_ids, self)?;
-        let [_, cl_rid, ms_rid, _, _, _] = rel_ids;
-        let sheet_ids = [
-            ms_rid.as_deref().ok_or("유류비 relationship Id 없음")?,
-            cl_rid.as_deref().ok_or("변경내역 relationship Id 없음")?,
-        ];
-        let mut sc = XmlScanner::new(workbook_xml);
-        sc.next_start_named("sheets")
-            .ok_or("workbook.xml sheets 태그 없음")?;
-        for ((exp_name, exp_id), exp_rid) in
-            [(MASTER_SHEET_NAME, "1"), (CHANGE_LOG_SHEET_NAME, "2")]
-                .into_iter()
-                .zip(sheet_ids)
-        {
-            let tag = sc
-                .next_start_named("sheet")
-                .filter(|tg| tg.name == "sheet" && tg.self_closing)
-                .ok_or("workbook sheet 태그 오류")?;
-            let mut attrs = [None, None, None, None];
-            XmlAttrScanner::parse_into(
-                tag.raw,
-                &["name", "sheetId", "state", "r:id"],
-                &mut attrs,
-                "sheet",
-            )?;
-            let [name, sheet_id, state, rid] = attrs;
-            (name.as_deref() == Some(exp_name)
-                && sheet_id.as_deref() == Some(exp_id)
-                && rid.as_deref() == Some(exp_rid)
-                && state.as_deref().is_none_or(|val| val == "visible"))
-            .ok_or("workbook.xml sheet 구성 불일치")?;
-        }
-        ensure(
-            sc.next_start_named("sheet").is_none(),
-            "workbook sheet 수 초과",
-        )
-    }
-    pub(super) fn take_worksheet_text(&mut self, name: &str) -> Result<String> {
-        let drawing_rid = if name == super::MASTER_SHEET_PATH {
-            let has_rels = self.has_part("xl/worksheets/_rels/sheet1.xml.rels");
-            ensure(
-                has_rels == self.has_part("xl/drawings/drawing1.xml"),
-                "drawing 관계 불일치",
-            )?;
-            if has_rels {
-                let rels_xml = self.take_text("xl/worksheets/_rels/sheet1.xml.rels")?;
-                let mut rels = [const { None }; SHEET_RELS.len()];
-                validate_relationship_set(
-                    &rels_xml,
-                    "sheet1.xml.rels",
-                    &SHEET_RELS,
-                    &mut rels,
-                    self,
-                )?;
-                let rid = rels
-                    .first_mut()
-                    .and_then(Option::take)
-                    .ok_or("drawing Id 없음")?
-                    .into_owned();
-                validate_empty_xml_root(
-                    &self.take_text("xl/drawings/drawing1.xml")?,
-                    "xdr:wsDr",
-                    &[
-                        (
-                            "xmlns:xdr",
-                            "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
-                        ),
-                        (
-                            "xmlns:a",
-                            "http://schemas.openxmlformats.org/drawingml/2006/main",
-                        ),
-                        ("xmlns:r", OFFICE_DOC_REL_NS),
-                    ],
-                    "drawing1.xml",
-                )?;
-                Some(rid)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let mut xml = self.take_text(name)?;
-        if drawing_rid.is_none() && !xml.contains("drawing") {
-            return Ok(xml);
-        }
-        let mut sc = XmlScanner::new(&xml);
-        match (drawing_rid, sc.next_start_named("drawing")) {
-            (Some(exp_rid), Some(tag)) if tag.name == "drawing" && tag.self_closing => {
-                validate_exact_attrs(
-                    tag.raw,
-                    &[("r:id", exp_rid.as_str())],
-                    format_args!("drawing"),
-                )?;
-                let span = tag.start..tag.end.strict_add(1);
-                sc.skip_to(span.end);
-                ensure(
-                    sc.next_start_named("drawing").is_none(),
-                    "drawing 참조 중복",
-                )?;
-                xml.replace_range(span, "");
-            }
-            (Some(_), None) => bail!("sheet1.xml 빈 drawing 참조 없음"),
-            (None | Some(_), Some(_)) => bail!("대응하는 drawing part 없는 참조"),
-            (None, None) => {}
-        }
+    pub(super) fn shared_strings_text(&self) -> Result<&str> {
+        let xml = self.text("xl/sharedStrings.xml")?;
+        validate_spreadsheet_xml_document(xml, "sst", "sharedStrings.xml", false, None)?;
         Ok(xml)
     }
     fn text(&self, name: &str) -> Result<&str> {
@@ -1130,6 +1040,113 @@ impl XlsxContainer {
             );
         }
         Ok(())
+    }
+    pub(super) fn validate_master_drawing(&self) -> Result<Option<String>> {
+        let has_rels = self.has_part("xl/worksheets/_rels/sheet1.xml.rels");
+        ensure(
+            has_rels == self.has_part("xl/drawings/drawing1.xml"),
+            "drawing 관계 불일치",
+        )?;
+        if !has_rels {
+            return Ok(None);
+        }
+        let rels_xml = self.text("xl/worksheets/_rels/sheet1.xml.rels")?;
+        let mut rels = [const { None }; SHEET_RELS.len()];
+        validate_relationship_set(rels_xml, "sheet1.xml.rels", &SHEET_RELS, &mut rels, self)?;
+        let rid = rels
+            .first_mut()
+            .and_then(Option::take)
+            .ok_or("drawing Id 없음")?
+            .into_owned();
+        validate_empty_xml_root(
+            self.text("xl/drawings/drawing1.xml")?,
+            "xdr:wsDr",
+            &[
+                (
+                    "xmlns:xdr",
+                    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+                ),
+                (
+                    "xmlns:a",
+                    "http://schemas.openxmlformats.org/drawingml/2006/main",
+                ),
+                ("xmlns:r", OFFICE_DOC_REL_NS),
+            ],
+            "drawing1.xml",
+        )?;
+        Ok(Some(rid))
+    }
+    fn validate_workbook_dependencies(&self, workbook_xml: &str) -> Result<()> {
+        let wb_rels = self.text("xl/_rels/workbook.xml.rels")?;
+        let mut rel_ids = [const { None }; WB_RELS.len()];
+        validate_relationship_set(wb_rels, "workbook.xml.rels", &WB_RELS, &mut rel_ids, self)?;
+        let [_, cl_rid, ms_rid, _, _, _] = rel_ids;
+        let sheet_ids = [
+            ms_rid.as_deref().ok_or("유류비 relationship Id 없음")?,
+            cl_rid.as_deref().ok_or("변경내역 relationship Id 없음")?,
+        ];
+        let mut sc = XmlScanner::new(workbook_xml);
+        sc.next_start_named("sheets")
+            .ok_or("workbook.xml sheets 태그 없음")?;
+        for ((exp_name, exp_id), exp_rid) in
+            [(MASTER_SHEET_NAME, "1"), (CHANGE_LOG_SHEET_NAME, "2")]
+                .into_iter()
+                .zip(sheet_ids)
+        {
+            let tag = sc
+                .next_start_named("sheet")
+                .filter(|tg| tg.name == "sheet" && tg.self_closing)
+                .ok_or("workbook sheet 태그 오류")?;
+            let mut attrs = [None, None, None, None];
+            XmlAttrScanner::parse_into(
+                tag.raw,
+                &["name", "sheetId", "state", "r:id"],
+                &mut attrs,
+                "sheet",
+            )?;
+            let [name, sheet_id, state, rid] = attrs;
+            (name.as_deref() == Some(exp_name)
+                && sheet_id.as_deref() == Some(exp_id)
+                && rid.as_deref() == Some(exp_rid)
+                && state.as_deref().is_none_or(|val| val == "visible"))
+            .ok_or("workbook.xml sheet 구성 불일치")?;
+        }
+        ensure(
+            sc.next_start_named("sheet").is_none(),
+            "workbook sheet 수 초과",
+        )
+    }
+    pub(super) fn worksheet_text(
+        &self,
+        name: &str,
+        drawing_rid: Option<&str>,
+    ) -> Result<Cow<'_, str>> {
+        let xml = self.text(name)?;
+        if drawing_rid.is_none() && !xml.contains("drawing") {
+            return Ok(Cow::Borrowed(xml));
+        }
+        let mut sc = XmlScanner::new(xml);
+        match (drawing_rid, sc.next_start_named("drawing")) {
+            (Some(exp_rid), Some(tag)) if tag.name == "drawing" && tag.self_closing => {
+                validate_exact_attrs(tag.raw, &[("r:id", exp_rid)], format_args!("drawing"))?;
+                let span = tag.start..tag.end.strict_add(1);
+                sc.skip_to(span.end);
+                ensure(
+                    sc.next_start_named("drawing").is_none(),
+                    "drawing 참조 중복",
+                )?;
+                let mut owned = str_cap(
+                    xml.len().strict_sub(span.end.strict_sub(span.start)),
+                    "worksheet XML",
+                )?;
+                owned.push_str(or_abort(xml.get(..span.start)));
+                owned.push_str(or_abort(xml.get(span.end..)));
+                Ok(Cow::Owned(owned))
+            }
+            (Some(_), None) => bail!("sheet1.xml 빈 drawing 참조 없음"),
+            (None | Some(_), Some(_)) => bail!("대응하는 drawing part 없는 참조"),
+            (None, None) => Ok(Cow::Borrowed(xml)),
+        }
     }
 }
 fn parse_bool_attr(value: &str) -> Option<bool> {

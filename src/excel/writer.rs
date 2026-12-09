@@ -224,11 +224,10 @@ impl Workbook {
     }
     pub(crate) fn from_container(mut container: XlsxContainer) -> Result<Self> {
         container.ensure_supported_workbook()?;
-        let master_xml = container.take_worksheet_text(MASTER_SHEET_PATH)?;
-        let cl_xml = container.take_worksheet_text(CHANGE_LOG_SHEET_PATH)?;
+        let drawing_rid = container.validate_master_drawing()?;
         let styles = container.package_prepare_excel_output()?;
-        let sst_xml = container.take_shared_strings_text()?;
-        let mut sc = XmlScanner::new(&sst_xml);
+        let sst_xml = container.shared_strings_text()?;
+        let mut sc = XmlScanner::new(sst_xml);
         let sst = sc
             .next_start_named("sst")
             .ok_or("sharedStrings XML에 <sst> 없음")?;
@@ -321,7 +320,9 @@ impl Workbook {
             entries,
             index: HashMap::new(),
         };
-        let load = |kind, xml| -> Result<Worksheet> {
+        drop(attrs);
+        container.discard_source_xml("xl/sharedStrings.xml");
+        let load = |kind, xml: &str| -> Result<Worksheet> {
             let ws = WorksheetParser {
                 cell_count: 0,
                 dense_formula_heads: Vec::new(),
@@ -334,10 +335,16 @@ impl Workbook {
             ws.semantic_validation(kind, &shared_strings)?;
             Ok(ws)
         };
-        let (master_sheet, change_log_sheet) = (
-            load(Sheet::Master, &master_xml)?,
-            load(Sheet::ChangeLog, &cl_xml)?,
-        );
+        let master_sheet = load(
+            Sheet::Master,
+            &container.worksheet_text(MASTER_SHEET_PATH, drawing_rid.as_deref())?,
+        )?;
+        container.discard_source_xml(MASTER_SHEET_PATH);
+        let change_log_sheet = load(
+            Sheet::ChangeLog,
+            &container.worksheet_text(CHANGE_LOG_SHEET_PATH, None)?,
+        )?;
+        container.discard_source_xml(CHANGE_LOG_SHEET_PATH);
         Ok(Self {
             change_log_sheet,
             container,
@@ -418,11 +425,12 @@ impl Workbook {
         ] {
             ws.validate_fixed_header(kind, &self.shared_strings)?;
             let (xml, cnt) = ws.to_xml(kind, last)?;
-            self.container.put_text(path, xml);
+            self.container.put_text(path, xml)?;
             drop(ws.take_rows());
             shared_count = shared_count.strict_add(cnt);
         }
         let sst_xml = self.shared_strings.to_xml(shared_count)?;
+        drop(self.shared_strings);
         let cap = WB_OPEN_XML
             .len()
             .strict_add(CALC_EXT_XML.len())
@@ -441,8 +449,8 @@ impl Workbook {
             CALC_EXT_XML,
             "</workbook>",
         ]);
-        self.container.put_text("xl/workbook.xml", wb);
-        self.container.put_text("xl/sharedStrings.xml", sst_xml);
+        self.container.put_text("xl/workbook.xml", wb)?;
+        self.container.put_text("xl/sharedStrings.xml", sst_xml)?;
         self.container.save(target_path, verification)
     }
     fn update_shared_string_catalog(&mut self) -> Result<()> {
@@ -517,21 +525,73 @@ impl WorksheetParser<'_> {
         row: &mut Row,
     ) -> Result<()> {
         let mut next_col = 1_u32;
-        while let Some(cell) =
-            sc.next_direct_element_named_until("c", row_name, 2, "worksheet row")?
-        {
-            let (body, info) = (cell.body, cell.opening);
-            let (mut ref_val, mut style_val, mut type_val) = (None, None, None);
-            let mut attributes = XmlAttrScanner::from_tag(&info);
-            while let Some((name, value)) = attributes.next()? {
-                let slot = match name {
-                    "r" => &mut ref_val,
-                    "s" => &mut style_val,
-                    "t" => &mut type_val,
-                    _ => bail_fmt!("cell 알 수 없는 {name} 속성"),
+        loop {
+            let fast = (|| {
+                let rest = sc.rest();
+                let (ref_tx, after_ref) = scan_quoted_ascii(rest.strip_prefix("<c r=\"")?)?;
+                let (style_tx, after_style) = match after_ref.strip_prefix(" s=\"") {
+                    Some(after_s) => {
+                        let (val, tail) = scan_quoted_ascii(after_s)?;
+                        (Some(val), tail)
+                    }
+                    None => (None, after_ref),
                 };
-                ensure_fmt!(slot.replace(value).is_none(), "cell {name} 속성 중복");
-            }
+                let (type_tx, after_type) = match after_style.strip_prefix(" t=\"") {
+                    Some(after_t) => {
+                        let (val, tail) = scan_quoted_ascii(after_t)?;
+                        (Some(val), tail)
+                    }
+                    None => (None, after_style),
+                };
+                if let Some(after_sc) = after_type.strip_prefix("/>") {
+                    let advance = rest.len().strict_sub(after_sc.len());
+                    return Some((ref_tx, style_tx, type_tx, "", true, advance));
+                }
+                let after_open = after_type.strip_prefix('>')?;
+                let close = after_open.find("</c>")?;
+                let fast_body = or_abort(after_open.get(..close));
+                (fast_body.is_empty()
+                    || simple_v(fast_body).is_some()
+                    || simple_shared_follower(fast_body).is_some())
+                .then(|| {
+                    let advance = rest
+                        .len()
+                        .strict_sub(after_open.len())
+                        .strict_add(close)
+                        .strict_add(4);
+                    (ref_tx, style_tx, type_tx, fast_body, false, advance)
+                })
+            })();
+            let (ref_val, style_val, type_val, body, self_closing) =
+                if let Some((ref_tx, style_tx, type_tx, fast_body, fast_sc, advance)) = fast {
+                    sc.skip_to(sc.cursor().strict_add(advance));
+                    (
+                        Some(Cow::Borrowed(ref_tx)),
+                        style_tx.map(Cow::Borrowed),
+                        type_tx.map(Cow::Borrowed),
+                        fast_body,
+                        fast_sc,
+                    )
+                } else {
+                    let Some(cell) =
+                        sc.next_direct_element_named_until("c", row_name, 2, "worksheet row")?
+                    else {
+                        break;
+                    };
+                    let (body, info) = (cell.body, cell.opening);
+                    let (mut ref_val, mut style_val, mut type_val) = (None, None, None);
+                    let mut attributes = XmlAttrScanner::from_tag(&info);
+                    while let Some((name, value)) = attributes.next()? {
+                        let slot = match name {
+                            "r" => &mut ref_val,
+                            "s" => &mut style_val,
+                            "t" => &mut type_val,
+                            _ => bail_fmt!("cell 알 수 없는 {name} 속성"),
+                        };
+                        ensure_fmt!(slot.replace(value).is_none(), "cell {name} 속성 중복");
+                    }
+                    (ref_val, style_val, type_val, body, info.self_closing)
+                };
             let ref_tx = ref_val
                 .as_deref()
                 .ok_or_else(|| fmt_err!("cell ref 없음: row={row_num}"))?;
@@ -541,8 +601,7 @@ impl WorksheetParser<'_> {
                 ref_row == row_num && col >= next_col,
                 "cell 위치/순서 오류: row={row_num}, col={col}"
             );
-            let omit_note =
-                self.sheet == Sheet::Master && row_num == 2 && col != 1 && info.self_closing;
+            let omit_note = self.sheet == Sheet::Master && row_num == 2 && col != 1 && self_closing;
             let style = (!omit_note)
                 .then_some(style_val)
                 .flatten()
@@ -563,7 +622,7 @@ impl WorksheetParser<'_> {
                 Some(other) => bail_fmt!("미지원 cell type: {other}"),
             };
             let has_attrs = style.is_some() || value_type != CellType::Gen;
-            let retain = if info.self_closing {
+            let retain = if self_closing {
                 ensure(!is_shared, "shared string cell 본문 없음")?;
                 has_attrs.then(String::new)
             } else if is_shared {
@@ -615,6 +674,23 @@ impl WorksheetParser<'_> {
         let col = cell.col;
         ensure_fmt!(self.cell_count < MAX_CELLS, "worksheet cell 한도 초과");
         if !cell.inner_xml.is_empty() && simple_v(&cell.inner_xml).is_none() {
+            if let Some(si_tx) = simple_shared_follower(&cell.inner_xml) {
+                let si = parse_u32(si_tx, "shared formula si")?;
+                let index = si as usize;
+                let hd = self
+                    .dense_formula_heads
+                    .get_mut(index)
+                    .or_else(|| self.sparse_formula_heads.get_mut(&si))
+                    .ok_or_else(|| fmt_err!("anchor 없음: si={si}"))?;
+                ensure_fmt!(
+                    col == hd.anchor_col && (hd.anchor_row..=hd.last_row).contains(&row_num),
+                    "follower 범위 초과: si={si}"
+                );
+                hd.seen = hd.seen.strict_add(1);
+                row.cells.push(cell);
+                self.cell_count = self.cell_count.strict_add(1);
+                return Ok(());
+            }
             let inner = cell.inner_xml.as_str();
             let mut f_sc = XmlScanner::new(inner);
             let (mut formula_el, mut has_cache) = (None, false);
@@ -1634,7 +1710,10 @@ fn has_edge_ws(text: &str) -> bool {
         || text.chars().next_back().is_some_and(char::is_whitespace)
 }
 fn has_formula_xml(inner: &str) -> Result<bool> {
-    if inner.starts_with("<f/>") || inner.starts_with("<f>") {
+    if inner.starts_with("<f/>")
+        || inner.starts_with("<f>")
+        || simple_shared_follower(inner).is_some()
+    {
         return Ok(true);
     }
     if simple_v(inner).is_some() {
@@ -1807,6 +1886,28 @@ const fn row_index(row: u32) -> Option<usize> {
 }
 fn row_u32(len: usize) -> u32 {
     u32::try_from(len).unwrap_or_else(|_| process::abort())
+}
+fn scan_quoted_ascii(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let end = bytes.iter().position(|&byte| byte == b'"')?;
+    bytes
+        .get(..end)?
+        .iter()
+        .all(|&byte| (0x20..=0x7E).contains(&byte) && !matches!(byte, b'&' | b'<' | b'>' | b'\''))
+        .then(|| {
+            (
+                or_abort(text.get(..end)),
+                or_abort(text.get(end.strict_add(1)..)),
+            )
+        })
+}
+fn simple_shared_follower(inner: &str) -> Option<&str> {
+    let rest = inner.strip_prefix("<f t=\"shared\" si=\"")?;
+    let (si_tx, after_f) = rest.split_once("\"/>")?;
+    (!si_tx.is_empty()
+        && si_tx.bytes().all(|byte| byte.is_ascii_digit())
+        && (after_f == "<v/>" || simple_v(after_f).is_some()))
+    .then_some(si_tx)
 }
 fn simple_v(inner: &str) -> Option<&str> {
     inner
