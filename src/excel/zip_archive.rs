@@ -128,6 +128,15 @@ struct ZipCentralDirectory<'bytes> {
     cursor: usize,
     end: usize,
 }
+impl RawZipEntry {
+    pub(super) fn matches(&self, bytes: &[u8]) -> Result<bool> {
+        if bytes.len() != self.uncompressed_len || crc32_update(u32::MAX, bytes) != !self.crc32 {
+            return Ok(false);
+        }
+        let (original, _) = deflate::Inflater(&self.compressed, self.uncompressed_len).inflate()?;
+        Ok(original == bytes)
+    }
+}
 impl StreamingZipWriter<'_> {
     fn ensure_output_limit(&self, len: usize, context: &str) -> Result<usize> {
         let next = self

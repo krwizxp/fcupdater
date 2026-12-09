@@ -320,7 +320,9 @@ impl Workbook {
             entries,
             index: HashMap::new(),
         };
-        let load = |kind, xml| -> Result<Worksheet> {
+        drop(attrs);
+        container.discard_source_xml("xl/sharedStrings.xml");
+        let load = |kind, xml: &str| -> Result<Worksheet> {
             let ws = WorksheetParser {
                 cell_count: 0,
                 dense_formula_heads: Vec::new(),
@@ -333,14 +335,16 @@ impl Workbook {
             ws.semantic_validation(kind, &shared_strings)?;
             Ok(ws)
         };
-        let (master_sheet, change_log_sheet) = {
-            let master_xml = container.worksheet_text(MASTER_SHEET_PATH, drawing_rid.as_deref())?;
-            let cl_xml = container.worksheet_text(CHANGE_LOG_SHEET_PATH, None)?;
-            (
-                load(Sheet::Master, &master_xml)?,
-                load(Sheet::ChangeLog, &cl_xml)?,
-            )
-        };
+        let master_sheet = load(
+            Sheet::Master,
+            &container.worksheet_text(MASTER_SHEET_PATH, drawing_rid.as_deref())?,
+        )?;
+        container.discard_source_xml(MASTER_SHEET_PATH);
+        let change_log_sheet = load(
+            Sheet::ChangeLog,
+            &container.worksheet_text(CHANGE_LOG_SHEET_PATH, None)?,
+        )?;
+        container.discard_source_xml(CHANGE_LOG_SHEET_PATH);
         Ok(Self {
             change_log_sheet,
             container,
@@ -421,11 +425,12 @@ impl Workbook {
         ] {
             ws.validate_fixed_header(kind, &self.shared_strings)?;
             let (xml, cnt) = ws.to_xml(kind, last)?;
-            self.container.put_text(path, xml);
+            self.container.put_text(path, xml)?;
             drop(ws.take_rows());
             shared_count = shared_count.strict_add(cnt);
         }
         let sst_xml = self.shared_strings.to_xml(shared_count)?;
+        drop(self.shared_strings);
         let cap = WB_OPEN_XML
             .len()
             .strict_add(CALC_EXT_XML.len())
@@ -444,8 +449,8 @@ impl Workbook {
             CALC_EXT_XML,
             "</workbook>",
         ]);
-        self.container.put_text("xl/workbook.xml", wb);
-        self.container.put_text("xl/sharedStrings.xml", sst_xml);
+        self.container.put_text("xl/workbook.xml", wb)?;
+        self.container.put_text("xl/sharedStrings.xml", sst_xml)?;
         self.container.save(target_path, verification)
     }
     fn update_shared_string_catalog(&mut self) -> Result<()> {

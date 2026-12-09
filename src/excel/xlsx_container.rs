@@ -499,6 +499,9 @@ impl TempArchivePromotion<'_> {
     }
 }
 impl XlsxContainer {
+    pub(super) fn discard_source_xml(&mut self, name: &str) {
+        *or_abort(self.parts.get_mut(part_index(name))) = None;
+    }
     pub(super) fn ensure_supported_workbook(&self) -> Result<()> {
         let wb_xml = self.text("xl/workbook.xml")?;
         let root =
@@ -658,7 +661,7 @@ impl XlsxContainer {
             core_xml.push_str("</cp:coreProperties>");
             core_xml.into_bytes()
         };
-        self.replace_part("docProps/core.xml", core_bytes);
+        self.replace_part("docProps/core.xml", core_bytes)?;
         let app_bytes = {
             let app_in = self.text("docProps/app.xml")?;
             let (mut app_sc, app_root) = scan_xml_root(app_in, "Properties", "app.xml")?;
@@ -688,7 +691,7 @@ impl XlsxContainer {
             app_xml.extend(["<Application>", crate::APP_NAME, "</Application><HeadingPairs><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>워크시트</vt:lpstr></vt:variant><vt:variant><vt:i4>2</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>유류비</vt:lpstr><vt:lpstr>변경내역</vt:lpstr></vt:vector></TitlesOfParts></Properties>"]);
             app_xml.into_bytes()
         };
-        self.replace_part("docProps/app.xml", app_bytes);
+        self.replace_part("docProps/app.xml", app_bytes)?;
         for (idx, (name, role, _)) in XLSX_PARTS.into_iter().enumerate() {
             let slot = or_abort(self.parts.get_mut(idx));
             let raw_slot = or_abort(self.source_raw.get_mut(idx));
@@ -845,17 +848,23 @@ impl XlsxContainer {
         }
         Ok((mapping, false))
     }
-    pub(super) fn put_text(&mut self, name: &str, content: String) {
-        self.replace_part(name, content.into_bytes());
+    pub(super) fn put_text(&mut self, name: &str, content: String) -> Result<()> {
+        self.replace_part(name, content.into_bytes())
     }
-    fn replace_part(&mut self, name: &str, bytes: Vec<u8>) {
+    fn replace_part(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
         let idx = part_index(name);
         let slot = or_abort(self.parts.get_mut(idx));
         if slot.as_deref() == Some(bytes.as_slice()) {
-            return;
+            return Ok(());
+        }
+        let raw = or_abort(self.source_raw.get_mut(idx));
+        if let Some(entry) = raw.as_ref()
+            && (slot.is_some() || !entry.matches(&bytes)?)
+        {
+            *raw = None;
         }
         *slot = Some(bytes);
-        *or_abort(self.source_raw.get_mut(idx)) = None;
+        Ok(())
     }
     pub(super) fn save(mut self, target_xlsx: &Path, verification: SaveVerification) -> Result<()> {
         let mut archive_parts = vec_cap(XLSX_PARTS.len(), "package part 목록")?;
@@ -930,6 +939,7 @@ impl XlsxContainer {
                 self.source_permissions,
             )
             .create()?;
+            drop(archive_parts);
             match verification {
                 SaveVerification::Skip => {}
                 SaveVerification::Verify => tmp_archive.verify_saved_archive()?,
