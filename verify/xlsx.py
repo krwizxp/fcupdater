@@ -10,12 +10,13 @@ host=next(s.split()[1] for s in subprocess.check_output(['rustc','-vV'],text=Tru
 print('PLATFORM',host,platform.platform(),os.cpu_count(),flush=True)
 def sha(x):return hashlib.sha256(x).hexdigest()
 def prepare(nm,patches):
+    source=root/"baseline" if nm=="main" else root
     d=work/nm
     d.mkdir()
     for f in ['Cargo.toml','Cargo.lock','clippy.toml']:
-        shutil.copy2(root/f,d/f)
+        shutil.copy2(source/f,d/f)
     for tree in ['src','examples','.cargo']:
-        if (root/tree).exists():shutil.copytree(root/tree,d/tree)
+        if (source/tree).exists():shutil.copytree(source/tree,d/tree)
     for patch in patches:
         subprocess.run(['git','apply','--whitespace=nowarn',str(assets/(patch+'.patch'))],cwd=d,check=True)
     return d
@@ -75,51 +76,18 @@ import zipfile,zlib,xml.etree.ElementTree as ET,re
 # Data is generated from this checkout only. No workbook or network response is published.
 master=root/'fuel_cost_chungcheong.xlsx'
 initial=master.read_bytes()
-if win:
-    try:
-        ps="""$ErrorActionPreference='Stop'
-if (![type]::GetTypeFromProgID('Excel.Application')) { Write-Output 'NO_EXCEL'; exit 0 }
-$excel=New-Object -ComObject Excel.Application
-try {
- $excel.Visible=$false
- $excel.DisplayAlerts=$false
- $excel.AutomationSecurity=3
- $b=$excel.Workbooks.Open($env:INPUT_XLSX,0,$true)
- $b.SaveAs($env:OUTPUT_XLSX,51)
- $b.Close($false)
- Write-Output 'EXCEL_SAVED'
-} finally { $excel.Quit() }
-"""
-        print('OFFICE',subprocess.run(['powershell','-NoProfile','-NonInteractive','-Command',ps],timeout=70,env=dict(os.environ,INPUT_XLSX=str(master),OUTPUT_XLSX=str(work/'office.xlsx'))).returncode)
-    except subprocess.TimeoutExpired:print('OFFICE_TIMEOUT')
-else:
-    print('MAC_EXCEL_INSTALLED',Path('/Applications/Microsoft Excel.app').exists())
 bookdir=work/'trial';bookdir.mkdir()
 book=bookdir/master.name
 paths={}
-def stage(nm):
-    d=prepare(nm,[] if nm=='main' else [nm])
-    if nm=='F2':
-        ex=d/'src/excel'
-        raw=(ex/'excel_styles.xml').read_bytes()
-        c=zlib.compressobj(9,zlib.DEFLATED,-15)
-        packed=c.compress(raw)+c.flush()
-        assert zlib.decompress(packed,-15)==raw
-        (ex/'style.deflate').write_bytes(packed)
-    return d
-for nm in ['main','F1','F2']:
-    d=stage(nm)
-    exe=build(d,'fcupdater')
-    package(d,exe)
-    paths[nm]=exe
-    assert subprocess.run([exe,'--version'],cwd=bookdir).returncode==0
-    if nm=='main':
+for nm in ['main','xlsx']:
+    paths[nm]=prepare(nm,[])
+    e=build(paths[nm],'fcupdater')
+    package(paths[nm],e)
+    if win:
         book.write_bytes(initial)
-        try:
-            live=subprocess.run([exe,'--verify'],cwd=bookdir,capture_output=True,timeout=80)
-            print('LIVE_STATUS',live.returncode,sha(book.read_bytes()) if not live.returncode else 'unavailable',flush=True)
-            if live.returncode:assert book.read_bytes()==initial
-        except subprocess.TimeoutExpired:print('LIVE_TIMEOUT')
+        r=subprocess.run([e,'--verify'],cwd=bookdir,capture_output=True,timeout=150)
+        print('LIVE_CHECK',nm,r.returncode,re.findall(r'WinHttp[A-Za-z]+|HTTP [0-9]{3}|\b12[0-9]{3}\b',r.stderr.decode('utf8','replace'))[:5],flush=True)
+        assert not r.returncode or book.read_bytes()==initial
 # Use an isolated, hash-locked parser/writer dependency to generate the BIFF fixtures.
 req=work/'requirements.txt'
 req.write_text('xlwt==1.3.0 --hash=sha256:a082260524678ba48a297d922cc385f58278b8aa68741596a87de01a9c628b2e\n')
@@ -171,13 +139,38 @@ for label,src in [('truncated',initial[:-15])]+([('Excel',(work/'office.xlsx').r
     results=[invoke(e,src,'low',True)[0] for e in paths.values()]
     assert len(set(results))==1 and (label!='truncated' or results[0][0]!=0)
     print('WORKBOOK',label,results[0][0],flush=True)
-for kind,flag in [('high',False),('high',True),('low',True),('same',True)]:
-    ref=invoke(paths['main'],initial,kind,flag)[0]
-    assert ref[0]==0
-    with zipfile.ZipFile(book) as z:assert z.testzip() is None
-    print('OUTPUT',kind,flag,ref[1],flush=True)
+def checked():
+    with zipfile.ZipFile(book) as z:
+        assert z.testzip()==None
+        ss=[''.join(t.text or '' for t in si.findall('.//{*}t')) for si in ET.fromstring(z.read('xl/sharedStrings.xml'))]
+        cells={};formulas=set()
+        for i in ['1','2']:
+            sheet=ET.fromstring(z.read('xl/worksheets/sheet'+i+'.xml'))
+            for c in sheet.findall('.//{*}c'):
+                key=(i,c.get('r'));v=c.findtext('{*}v');f=c.find('{*}f')
+                if f is not None:formulas.add(key)
+                if v is not None or f is not None:cells[key]=(ss[int(v)] if c.get('t')=='s' else v,ET.tostring(f) if f is not None else None)
+        if 'xl/calcChain.xml' in z.namelist():
+            refs=[(c.get('i'),c.get('r')) for c in ET.fromstring(z.read('xl/calcChain.xml'))]
+            assert len(refs)==len(formulas) and set(refs)==formulas
+            assert len(ET.fromstring(z.read('docProps/core.xml')))==0
+        return cells
+for kind in ['same','high','low']:
+    ref={};cells=None
+    for nm,e in paths.items():
+        sig,t=invoke(e,initial,kind,True)
+        assert sig[0]==0
+        got=checked()
+        if nm=='main':cells=got
+        else:
+            assert cells==got and ref['main'][2:]==sig[2:]
+            with zipfile.ZipFile(book) as z:assert len(z.namelist())==12
+            assert invoke(e,book.read_bytes(),kind,True)[0][0]==0
+            checked()
+        ref[nm]=sig
+    print('OUTPUT',kind,'match',len(cells),flush=True)
     def trial(nm,e):
-        sig,t=invoke(e,initial,kind,flag)
-        assert sig==ref,(nm,kind,flag)
+        sig,t=invoke(e,initial,kind,True)
+        assert sig==ref[nm]
         return t
-    bench(kind+str(int(flag)),paths,144,trial)
+    bench('xlsx-'+kind,paths,100,trial)

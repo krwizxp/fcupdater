@@ -88,7 +88,7 @@ impl ChangeLogUpdater<'_, '_, '_, '_> {
                 self.worksheet.copy_row_style(TPL_ROW, row, LAST_COL)?;
             }
             self.worksheet
-                .set_existing_cell_style_in_range(row, 5, LAST_COL, 26)?;
+                .set_existing_cell_style_in_range(row, 5, LAST_COL, 21)?;
             for (col, val) in [(1, reg), (2, name), (3, addr), (4, reason)] {
                 self.shared_string_table
                     .set_cell(self.worksheet, col, row, val)?;

@@ -93,13 +93,10 @@ macro_rules! rel_s {
 }
 const OFFICE_DOC_REL_NS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const REL_CONTENT_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
 const CT_DEFAULTS: [(&str, &str, PartRole); 6] = [
     ("emf", "image/x-emf", PartRole::OptionalInput),
-    (
-        "rels",
-        "application/vnd.openxmlformats-package.relationships+xml",
-        PartRole::Required,
-    ),
+    ("rels", REL_CONTENT_TYPE, PartRole::Required),
     ("xml", "application/xml", PartRole::Required),
     ("fntdata", "application/x-fontdata", PartRole::InputOnly),
     ("jpeg", "image/jpeg", PartRole::InputOnly),
@@ -126,18 +123,6 @@ const EXCEL_THEME_XML: &str = include_str!("excel_theme.xml");
 const EXCEL_CT_XML: &str = include_str!("excel_content_types.xml");
 const EXCEL_ROOT_RELS_XML: &str = include_str!("excel_root_rels.xml");
 const EXCEL_WB_RELS_XML: &str = include_str!("excel_workbook_rels.xml");
-const LO_XFS: [u8; 156] = [
-    164, 0, 0, 0, 0, 0, 164, 24, 31, 10, 0, 111, 164, 25, 0, 10, 0, 175, 164, 26, 0, 10, 0, 175,
-    164, 7, 0, 0, 64, 31, 164, 7, 0, 0, 63, 13, 164, 27, 0, 10, 0, 175, 164, 0, 0, 11, 0, 31, 164,
-    27, 0, 10, 0, 111, 169, 27, 0, 10, 0, 111, 164, 7, 0, 0, 46, 29, 171, 27, 0, 10, 0, 111, 164,
-    24, 31, 10, 63, 111, 164, 24, 31, 12, 0, 111, 164, 0, 0, 10, 0, 111, 166, 0, 0, 10, 63, 111,
-    169, 0, 0, 10, 63, 111, 166, 0, 0, 10, 63, 47, 164, 28, 0, 10, 0, 111, 164, 7, 0, 0, 63, 29,
-    166, 0, 0, 12, 63, 47, 164, 26, 0, 0, 0, 143, 164, 26, 0, 0, 63, 29, 164, 0, 0, 10, 0, 79, 164,
-    0, 0, 10, 0, 175, 172, 7, 0, 10, 0, 79,
-];
-const LO_STYLE_MAP: [u8; 26] = [
-    0, 3, 4, 24, 2, 1, 22, 0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 23, 18, 19, 20, 21,
-];
 const CORE_PROPS: [&str; 9] = [
     "dc:title",
     "dc:subject",
@@ -544,18 +529,25 @@ impl XlsxContainer {
                 props.opening.name == "workbookPr" && props.body.trim().is_empty(),
                 "workbookPr 오류",
             )?;
-            let mut date1904 = [None];
+            let mut props_attrs = [None, None, None];
             XmlAttrScanner::parse_into(
                 props.opening.raw,
-                &["date1904"],
-                &mut date1904,
+                &["date1904", "backupFile", "showObjects"],
+                &mut props_attrs,
                 "workbookPr",
             )?;
             ensure(
-                date1904[0]
+                props_attrs[0]
                     .as_deref()
                     .is_none_or(|val| matches!(val, "0" | "false")),
                 "workbookPr 1904 날짜 체계 미지원",
+            )?;
+            ensure(
+                props_attrs[1]
+                    .as_deref()
+                    .is_none_or(|value| matches!(value, "0" | "false"))
+                    && props_attrs[2].as_deref().is_none_or(|value| value == "all"),
+                "workbookPr 백업 또는 개체 설정 미지원",
             )?;
             ensure(
                 pr_sc.next_start_named("workbookPr").is_none(),
@@ -628,12 +620,12 @@ impl XlsxContainer {
         let (input_styles, canonical_styles) = self.prepare_style_map()?;
         let core_bytes = {
             let core_in = self.text("docProps/core.xml")?;
-            let mut core_xml = str_cap(core_in.len().strict_add(1), "core.xml")?;
+            let mut core_xml = str_cap(480, "core.xml")?;
             core_xml.push_str(concat!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
                 "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
             ));
-            let mut core_vals = [None; CORE_PROPS.len()];
+            let mut core_vals = [false; CORE_PROPS.len()];
             let (mut core_sc, core_root) = scan_xml_root(core_in, "cp:coreProperties", "core.xml")?;
             while let Some(el) = core_sc.next_direct_element_until(&core_root, "core.xml")? {
                 if let Some((&qual, slot)) = CORE_PROPS
@@ -641,23 +633,14 @@ impl XlsxContainer {
                     .zip(&mut core_vals)
                     .find(|&(&nm, _)| el.opening.name == nm)
                 {
-                    ensure_fmt!(slot.is_none(), "core.xml {qual} 중복");
+                    ensure_fmt!(!*slot, "core.xml {qual} 중복");
                     ensure_fmt!(!el.body.contains('<'), "core.xml {qual} 본문 오류");
                     decode_xml_entities(el.body)
                         .map_err(|src| fmt_src!(src, "core.xml {qual} 본문 오류"))?;
-                    *slot = Some(el.body);
+                    *slot = true;
                 }
             }
-            for (name, val) in CORE_PROPS.into_iter().zip(core_vals) {
-                if let Some(body) = val {
-                    let extra = if name.starts_with("dcterms:") {
-                        " xsi:type=\"dcterms:W3CDTF\""
-                    } else {
-                        ""
-                    };
-                    core_xml.extend(["<", name, extra, ">", body, "</", name, ">"]);
-                }
-            }
+            // Never carry editor names, timestamps or free-text document properties forward.
             core_xml.push_str("</cp:coreProperties>");
             core_xml.into_bytes()
         };
@@ -672,10 +655,7 @@ impl XlsxContainer {
                     "TotalTime 중복",
                 )?;
             }
-            let mut app_xml = str_cap(
-                960_usize.strict_add(total_time.map_or(0, str::len)),
-                "app.xml",
-            )?;
+            let mut app_xml = str_cap(960, "app.xml")?;
             app_xml.push_str(concat!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
                 "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">",
@@ -686,9 +666,8 @@ impl XlsxContainer {
                     .parse::<i32>()
                     .map_err(|src| err_src("TotalTime 해석 실패", src))?;
                 ensure(val >= 0_i32, "TotalTime 음수 불가")?;
-                app_xml.extend(["<TotalTime>", body, "</TotalTime>"]);
             }
-            app_xml.extend(["<Application>", crate::APP_NAME, "</Application><HeadingPairs><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>워크시트</vt:lpstr></vt:variant><vt:variant><vt:i4>2</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>유류비</vt:lpstr><vt:lpstr>변경내역</vt:lpstr></vt:vector></TitlesOfParts></Properties>"]);
+            app_xml.extend(["<Application>", crate::APP_NAME, "</Application><ScaleCrop>false</ScaleCrop><HeadingPairs><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>워크시트</vt:lpstr></vt:variant><vt:variant><vt:i4>2</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>유류비</vt:lpstr><vt:lpstr>변경내역</vt:lpstr></vt:vector></TitlesOfParts><LinksUpToDate>false</LinksUpToDate><SharedDoc>false</SharedDoc><HyperlinksChanged>false</HyperlinksChanged></Properties>"]);
             app_xml.into_bytes()
         };
         self.replace_part("docProps/app.xml", app_bytes)?;
@@ -718,7 +697,7 @@ impl XlsxContainer {
                         *raw_slot = None;
                     }
                 }
-                None if slot.is_none() => process::abort(),
+                None if slot.is_none() && role == PartRole::Required => process::abort(),
                 None => {}
             }
         }
@@ -818,6 +797,7 @@ impl XlsxContainer {
                     "general" => 0,
                     "center" => 64,
                     "left" => 128,
+                    "right" => 192,
                     _ => return None,
                 };
                 key[5] |= match aa[1].as_deref()? {
@@ -834,15 +814,41 @@ impl XlsxContainer {
                 {
                     return None;
                 }
-                LO_XFS
-                    .as_chunks::<6>()
-                    .0
-                    .iter()
-                    .position(|cand| cand == &key)
-                    .filter(|&idx| idx != 7)
-                    .and_then(|idx| LO_STYLE_MAP.get(idx))
-                    .copied()
-                    .map(u32::from)
+                if usize::from(key[1]) >= cat.src_fonts.len()
+                    || usize::from(key[3]) >= cat.src_borders.len()
+                {
+                    return None;
+                }
+                // Calc can split a font into Latin and CJK variants on each save.
+                // Match the complete formatting signature, not the cellXfs position.
+                Some(match key {
+                    [164, 0, 0, 0, 0, 0] => 0,
+                    [164, 7, 0, 0, 63, 13] => 1,
+                    [164, 7, 0, 0, 64, 31] => 2,
+                    [164, 24 | 29 | 33, 31, 10, 0, 111] => 3,
+                    [164, 25 | 30, 0, 10, 0, 175] => 4,
+                    [164, 25 | 27 | 31, 0, 10, 0, 111] => 5,
+                    [169, 25 | 27, 0, 10, 0, 111] => 6,
+                    [164, 7, 0, 0, 46, 29] => 7,
+                    [171, 25 | 27, 0, 10, 0, 111] => 8,
+                    [164, 24 | 29 | 33, 31, 10, 63, 111] => 9,
+                    [164, 24, 31, 12, 0, 111] | [164, 29, 31, 11, 0, 111] => 10,
+                    [164, 0 | 32 | 35 | 37, 0, 10, 0, 111] => 11,
+                    [166, 0, 0, 10, 63, 111] => 12,
+                    [169, 0, 0, 10, 63, 111] => 13,
+                    [166, 0, 0, 10, 63, 47] => 14,
+                    [164, 28 | 33 | 36, 0, 10, 0, 111] => 15,
+                    [164, 7, 0, 0, 63, 29] => 16,
+                    [166, 0, 0, 12, 63, 47] | [164 | 166, 27, 0, 0, 63, 29] => 17,
+                    [164, 0 | 32 | 37, 0, 10, 0, 79] => 18,
+                    [164, 0 | 32, 0, 10, 0, 175] => 19,
+                    [172, 7 | 34, 0, 10, 0, 79] => 20,
+                    [173, 7, 0, 10, 0, 239] => 21,
+                    [164, 26, 0, 10, 0, 175] => 22,
+                    [164, 26, 0, 0, 63, 29] => 25,
+                    [164, 26 | 27 | 38, 0, 0, 0, 143] => 26,
+                    _ => return None,
+                })
             });
             mapping.push(resolved);
         }
@@ -1013,7 +1019,14 @@ impl XlsxContainer {
                         .iter()
                         .zip(&mut seen_ovr)
                         .find_map(|(&(cand, _, val), flag)| {
-                            (key.strip_prefix('/') == Some(cand) && val == Some(ct.as_ref()))
+                            (key.strip_prefix('/') == Some(cand)
+                                && (val == Some(ct.as_ref())
+                                    || (matches!(
+                                        cand,
+                                        "_rels/.rels"
+                                            | "xl/_rels/workbook.xml.rels"
+                                            | "xl/worksheets/_rels/sheet1.xml.rels"
+                                    ) && ct == REL_CONTENT_TYPE)))
                                 .then_some(flag)
                         })
                 };

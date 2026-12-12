@@ -1,7 +1,7 @@
 use super::{
-    CHANGE_LOG_SHEET_NAME, CHANGE_LOG_SHEET_PATH, CanonicalStyleMap, FILTER_DATABASE_REF_PREFIX,
-    MASTER_SHEET_NAME, MASTER_SHEET_PATH, SPREADSHEETML_NAMESPACE, SaveVerification,
-    canonical_excel_fragment, copy_text,
+    CALC_CHAIN_PATH, CHANGE_LOG_SHEET_NAME, CHANGE_LOG_SHEET_PATH, CanonicalStyleMap,
+    FILTER_DATABASE_REF_PREFIX, MASTER_SHEET_NAME, MASTER_SHEET_PATH, SPREADSHEETML_NAMESPACE,
+    SaveVerification, canonical_excel_fragment, copy_text,
     xlsx_container::{XlsxContainer, validate_spreadsheet_xml_document},
     xml::{XmlAttrScanner, XmlScanner, decode_xml_entities, extract_first_tag_text},
 };
@@ -44,7 +44,6 @@ const CL_SUFFIX: &str = include_str!("excel_sheet2_suffix.xml");
 const CALC_EXT_XML: &str = concat!(
     "<extLst>",
     "<ext uri=\"{B58B0392-4F1F-4190-BB64-5DF3571DCE5F}\" xmlns:xcalcf=\"http://schemas.microsoft.com/office/spreadsheetml/2018/calcfeatures\"><xcalcf:calcFeatures><xcalcf:feature name=\"microsoft.com:RD\"/><xcalcf:feature name=\"microsoft.com:Single\"/><xcalcf:feature name=\"microsoft.com:FV\"/><xcalcf:feature name=\"microsoft.com:CNMTM\"/><xcalcf:feature name=\"microsoft.com:LET_WF\"/><xcalcf:feature name=\"microsoft.com:LAMBDA_WF\"/><xcalcf:feature name=\"microsoft.com:ARRAYTEXT_WF\"/></xcalcf:calcFeatures></ext>",
-    "<ext uri=\"{D14903EA-33C4-47F7-8F05-3474C54BE107}\" xmlns:xlwcv=\"http://schemas.microsoft.com/office/spreadsheetml/2024/workbookCompatibilityVersion\"><xlwcv:version setVersion=\"1\"/></ext>",
     "<ext uri=\"{7626C862-2A13-11E5-B345-FEFF819CDC9F}\" xmlns:loext=\"http://schemas.libreoffice.org/\"><loext:extCalcPr stringRefSyntax=\"CalcA1ExcelA1\"/></ext>",
     "</extLst>",
 );
@@ -217,6 +216,55 @@ impl SharedStringTable {
     }
 }
 impl Workbook {
+    fn calculation_chain(&self) -> Result<String> {
+        // The fixed inputs precede the fuel rows. K through W are in dependency
+        // order. Rank in column A depends on the entire T range, so emit it last.
+        let mut xml = str_cap(
+            self.master_sheet
+                .rows
+                .len()
+                .strict_mul(264)
+                .strict_add(self.change_log_sheet.rows.len().strict_mul(66))
+                .strict_add(512),
+            "calcChain",
+        )?;
+        xml.push_str(concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
+            "<calcChain xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        ));
+        let mut first = true;
+        let mut buf = NumBuffer::new();
+        let mut letters = [0_u8; 3];
+        for (sheet, id, ranks) in [
+            (&self.master_sheet, "1", false),
+            (&self.master_sheet, "1", true),
+            (&self.change_log_sheet, "2", false),
+        ] {
+            for (num, row) in (1..=MAX_A1_ROW).zip(&sheet.rows) {
+                for cell in row
+                    .cells
+                    .iter()
+                    .take(if ranks { 1 } else { row.cells.len() })
+                {
+                    if (cell.col == 1) != ranks || !cell.inner_xml.trim_start().starts_with("<f") {
+                        continue;
+                    }
+                    reserve_str(&mut xml, 32, "calcChain")?;
+                    xml.extend([
+                        "<c r=\"",
+                        col_name_into(cell.col, &mut letters)?,
+                        num.format_into(&mut buf),
+                        "\" i=\"",
+                        id,
+                        if first { "\" l=\"1\"/>" } else { "\"/>" },
+                    ]);
+                    first = false;
+                }
+            }
+        }
+        xml.push_str("</calcChain>");
+        Ok(xml)
+    }
     pub(crate) const fn change_log_sheet_mut(
         &mut self,
     ) -> (&mut Worksheet, &mut SharedStringTable) {
@@ -403,11 +451,18 @@ impl Workbook {
         filter_last_row: u32,
         cl_last_row: u32,
     ) -> Result<()> {
+        // Excel materializes the empty, styled cells of the merged note (A2:T2).
+        for col in 2..=20 {
+            Worksheet::get_or_create_cell_mut(&mut self.master_sheet.rows, col, 2)?.style =
+                Some(24);
+        }
         self.update_shared_string_catalog()?;
         self.request_recalculation_caches()?;
         self.master_sheet.canonical_share_formulas(Sheet::Master)?;
         self.change_log_sheet
             .canonical_share_formulas(Sheet::ChangeLog)?;
+        self.container
+            .put_text(CALC_CHAIN_PATH, self.calculation_chain()?)?;
         let mut shared_count = 0_usize;
         for (ws, kind, path, last) in [
             (
@@ -439,13 +494,13 @@ impl Workbook {
         let mut wb = str_cap(cap, "workbook XML")?;
         wb.extend([
             WB_OPEN_XML,
-            "<workbookPr/><bookViews><workbookView/></bookViews>",
+            "<workbookPr/><bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"0\" windowHeight=\"0\"/></bookViews>",
             "<sheets><sheet name=\"유류비\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"변경내역\" sheetId=\"2\" r:id=\"rId2\"/></sheets><definedNames><definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">",
             FILTER_DATABASE_REF_PREFIX,
         ]);
         push_dec!(&mut wb, filter_last_row);
         wb.extend([
-            "</definedName></definedNames><calcPr/>",
+            "</definedName></definedNames><calcPr calcId=\"191028\"/>",
             CALC_EXT_XML,
             "</workbook>",
         ]);
@@ -454,6 +509,18 @@ impl Workbook {
         self.container.save(target_path, verification)
     }
     fn update_shared_string_catalog(&mut self) -> Result<()> {
+        // Literal strings use the SST. Formula string results stay in the cell.
+        for ws in [&mut self.master_sheet, &mut self.change_log_sheet] {
+            for cell in ws.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                if cell.value_type == CellType::Str
+                    && let Some(text) = simple_v(&cell.inner_xml)
+                {
+                    cell.value_type =
+                        CellType::Sst(self.shared_strings.intern(&decode_xml_entities(text)?)?);
+                    cell.inner_xml.clear();
+                }
+            }
+        }
         let count = self.shared_strings.entries.len();
         self.shared_strings.index = HashMap::new();
         let mut map = vec_cap(count, "SST 변환표")?;
@@ -1439,6 +1506,14 @@ impl Worksheet {
         for (row_num, row) in (1_u32..=MAX_A1_ROW).zip(&self.rows) {
             let row_tx = row_num.format_into(&mut row_buf);
             out.extend(["<row r=\"", row_tx, "\"", &row.attrs_xml]);
+            let descent = match (sheet, row_num) {
+                (Sheet::ChangeLog, 3) => "0.25",
+                (Sheet::ChangeLog, _) | (Sheet::Master, 1) => "0.2",
+                (Sheet::Master, _) if row_num > last_data_row => "0.2",
+                (Sheet::Master, _) if row.cells.iter().any(|cell| cell.style == Some(17)) => "0.3",
+                (Sheet::Master, _) => "0.25",
+            };
+            out.extend([" x14ac:dyDescent=\"", descent, "\""]);
             if row.cells.is_empty() {
                 out.push_str("/>");
                 continue;
@@ -1590,16 +1665,23 @@ fn canon_style(
         && let Some(column) = col
     {
         match (row, column) {
-            (1, 1..=7) => return Ok(24),
-            (2, 1) => return Ok(25),
-            (3, 1..=2) => return Ok(22),
+            (1, 1..=7) => return Ok(22),
+            (2, 1) => return Ok(23),
+            (3, 1..=2) => return Ok(25),
             _ => {}
         }
     }
-    map.get(style as usize)
+    let mapped = map
+        .get(style as usize)
         .copied()
         .flatten()
-        .ok_or_else(|| fmt_err!("style 정규형 변환 불가: {style}"))
+        .ok_or_else(|| fmt_err!("style 정규형 변환 불가: {style}"))?;
+    // Calc can assign identical font IDs to different scripts in the same template.
+    Ok(match (sheet, row, col, mapped) {
+        (Sheet::Master, 4..=13, Some(3), 15) => 5,
+        (Sheet::Master, 4..=13, Some(1), 19) => 4,
+        _ => mapped,
+    })
 }
 #[inline]
 fn col_name_into(mut col: u32, buf: &mut [u8; 3]) -> Result<&str> {

@@ -63,7 +63,7 @@ const XLSX_PARTS: [(&str, PartRole, Option<&str>); 16] = [
     xp!("xl/styles.xml", Required, s "styles"),
     xp!("xl/sharedStrings.xml", Required, s "sharedStrings"),
     xp!("docProps/thumbnail.emf", InputOnly),
-    xp!(CALC_CHAIN_PATH, InputOnly, s "calcChain"),
+    xp!(CALC_CHAIN_PATH, OptionalInput, s "calcChain"),
     xp!("docProps/core.xml", Required, p "core-properties"),
     xp!("docProps/app.xml", Required, o "extended-properties"),
     xp!("docProps/custom.xml", InputOnly, o "custom-properties"),

@@ -1,4 +1,4 @@
-name: Independent F2 repeat and separate WinHTTP checks
+name: XLSX compatibility and native timing
 on:
   push:
     branches: ['verify/native-20261212-kr']
@@ -6,20 +6,22 @@ permissions:
   contents: read
 jobs:
   verify:
-    name: ${{ matrix.os }} ${{ matrix.script }}
+    name: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: windows-latest, script: diag}
-          - {os: windows-latest, script: repeat}
-          - {os: macos-26, script: repeat}
+        os: [windows-latest, macos-26, macos-26-intel, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: a8d40e13f90f4356cba2184684eae6e585758ee8
+          path: baseline
       - name: Install pinned Rust
         run: rustup toolchain install 1.100.1 --profile minimal --component llvm-tools-preview --no-self-update
       - name: Compare local builds and verify outputs
@@ -28,4 +30,4 @@ jobs:
           RUSTUP_TOOLCHAIN: 1.100.1
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then python verify/${{ matrix.script }}.py; else python3 verify/${{ matrix.script }}.py; fi
+          if [[ "$RUNNER_OS" == "Windows" ]]; then python verify/xlsx.py; else python3 verify/xlsx.py; fi
