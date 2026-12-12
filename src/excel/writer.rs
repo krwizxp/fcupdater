@@ -562,19 +562,25 @@ impl WorksheetParser<'_> {
                     return Some((ref_tx, style_tx, type_tx, "", true, advance));
                 }
                 let after_open = after_type.strip_prefix('>')?;
-                let close = after_open.find("</c>")?;
-                let fast_body = or_abort(after_open.get(..close));
-                (fast_body.is_empty()
-                    || simple_v(fast_body).is_some()
-                    || simple_shared_follower(fast_body).is_some())
-                .then(|| {
-                    let advance = rest
-                        .len()
-                        .strict_sub(after_open.len())
-                        .strict_add(close)
-                        .strict_add(4);
-                    (ref_tx, style_tx, type_tx, fast_body, false, advance)
-                })
+                let follower = shared_formula_prefix(after_open);
+                let tail = follower.map_or(after_open, |(_, suffix)| suffix);
+                let close = if let Some(value) = tail.strip_prefix("<v>") {
+                    value.get(value.find('<')?..)?.strip_prefix("</v>")?
+                } else if follower.is_some() {
+                    tail.strip_prefix("<v/>")?
+                } else {
+                    tail
+                };
+                let remaining = close.strip_prefix("</c>")?;
+                let fast_body = after_open.get(..after_open.len().strict_sub(close.len()))?;
+                Some((
+                    ref_tx,
+                    style_tx,
+                    type_tx,
+                    fast_body,
+                    false,
+                    rest.len().strict_sub(remaining.len()),
+                ))
             })();
             let (ref_val, style_val, type_val, body, self_closing) =
                 if let Some((ref_tx, style_tx, type_tx, fast_body, fast_sc, advance)) = fast {
@@ -1929,13 +1935,16 @@ fn scan_quoted_ascii(text: &str) -> Option<(&str, &str)> {
             )
         })
 }
-fn simple_shared_follower(inner: &str) -> Option<&str> {
+fn shared_formula_prefix(inner: &str) -> Option<(&str, &str)> {
     let rest = inner.strip_prefix("<f t=\"shared\" si=\"")?;
-    let (si_tx, after_f) = rest.split_once("\"/>")?;
-    (!si_tx.is_empty()
-        && si_tx.bytes().all(|byte| byte.is_ascii_digit())
-        && (after_f == "<v/>" || simple_v(after_f).is_some()))
-    .then_some(si_tx)
+    let (si_tx, tail) = rest.split_once('"')?;
+    let after_f = tail.strip_prefix("/>")?;
+    (!si_tx.is_empty() && si_tx.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((si_tx, after_f))
+}
+fn simple_shared_follower(inner: &str) -> Option<&str> {
+    let (si_tx, after_f) = shared_formula_prefix(inner)?;
+    (after_f == "<v/>" || simple_v(after_f).is_some()).then_some(si_tx)
 }
 fn simple_v(inner: &str) -> Option<&str> {
     inner

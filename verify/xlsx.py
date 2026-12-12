@@ -115,6 +115,7 @@ def trainprod():
             blob=base64.b64encode(zlib.compress(data,9)).decode()
             for i in range(0,len(blob),3000):print('PROFILE',i,blob[i:i+3000],flush=True)
             exe=build(d,'fcupdater',profile=True)
+        if win:shutil.copyfile(exe,Path(os.environ['RUNNER_TEMP'])/'restore.exe')
         package(d,exe)
         if not live(exe,nm+'-release'):return False
     return True
@@ -128,10 +129,10 @@ if not win:
             time.sleep(4)
         if rc:can=False
 if win:assert host=='x86_64-pc-windows-msvc'
-ok=can and trainprod()
-print('LIVE_RESULT',ok,flush=True)
+live_ok=can and trainprod()
+print('LIVE_RESULT',live_ok,flush=True)
 if os.environ.get('LIVE_ONLY'):
-    sys.exit(0 if ok else 1)
+    sys.exit(0 if live_ok else 1)
 paths={}
 for nm in ['main','xlsx']:
     paths[nm]=prepare(nm+'-replay',[])
@@ -242,4 +243,4 @@ for ty,backup,ok in [(mime,b'false',True),(mime,b'true',False),(b'wrong',b'false
     if ok:checked()
 print('WORKBOOK explicit-relationships pass',flush=True)
 
-assert ok, 'live product PGO verification incomplete'
+assert live_ok, 'live product PGO verification incomplete'

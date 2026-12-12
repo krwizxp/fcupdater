@@ -27,18 +27,26 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libcurl4-openssl-dev
       - name: Install pinned Rust
         run: rustup toolchain install 1.100.1 --profile minimal --component llvm-tools-preview,clippy,rustfmt --no-self-update
-      - name: Strict native preflight
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./verify/pre.ps1
-      - name: Compare local builds and verify outputs
-        env:
-          PYTHONUTF8: "1"
-          RUSTUP_TOOLCHAIN: 1.100.1
+      - name: Pinned source checks
         shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
         run: |
           rustc -Vv
           cargo fmt --all -- --check
           cargo clippy --all-targets --frozen -- -D warnings
           cargo test --frozen
-          if [[ "$RUNNER_OS" == "Windows" ]]; then python verify/xlsx.py; else python3 verify/xlsx.py; fi
+      - name: WinHTTP preflight, workload and restoration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          RUSTUP_TOOLCHAIN: 1.100.1
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./verify/pre.ps1
+      - name: Unix native checks
+        if: runner.os != 'Windows'
+        env:
+          PYTHONUTF8: "1"
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: python3 verify/xlsx.py
