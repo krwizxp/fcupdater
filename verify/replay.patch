@@ -1,0 +1,15 @@
+--- a/src/update_run.rs
++++ b/src/update_run.rs
+@@ -33,7 +33,11 @@
+ }
+ impl UpdateRun<'_> {
+     fn load_source(&mut self) -> Result<LoadedSource> {
+-        let source_data = SourceDownload::default().refresh_source()?;
++        let source_data = if let Some(local_path) = std::env::var_os("TEST_XLS") {
++            std::fs::read(local_path)?
++        } else {
++            SourceDownload::default().refresh_source()?
++        };
+         writeln!(self.out, "Opinet 소스 데이터 준비 완료")?;
+         let mut loaded = LoadedSource {
+             index: HashMap::new(),

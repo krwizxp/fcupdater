@@ -1,0 +1,28 @@
+name: Native candidate comparison
+on:
+  push:
+    branches: ['verify/native-20261212-kr']
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --component llvm-tools-preview --no-self-update
+      - name: Compare local builds and verify outputs
+        env:
+          PYTHONUTF8: "1"
+          RUSTUP_TOOLCHAIN: 1.100.1
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then python verify/compare.py; else python3 verify/compare.py; fi
