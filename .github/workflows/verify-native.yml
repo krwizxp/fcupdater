@@ -1,4 +1,4 @@
-name: Native candidate comparison
+name: Production PGO and WinHTTP recovery
 on:
   push:
     branches: ['verify/native-20261212-kr']
@@ -25,4 +25,4 @@ jobs:
           RUSTUP_TOOLCHAIN: 1.100.1
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then python verify/compare.py; else python3 verify/compare.py; fi
+          if [[ "$RUNNER_OS" == "Windows" ]]; then python verify/pack.py; else python3 verify/pack.py; fi
