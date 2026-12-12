@@ -1,4 +1,4 @@
-name: Production PGO and WinHTTP recovery
+name: Independent F2 repeat and separate WinHTTP checks
 on:
   push:
     branches: ['verify/native-20261212-kr']
@@ -6,11 +6,14 @@ permissions:
   contents: read
 jobs:
   verify:
-    name: ${{ matrix.os }}
+    name: ${{ matrix.os }} ${{ matrix.script }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-26, macos-26-intel]
+        include:
+          - {os: windows-latest, script: diag}
+          - {os: windows-latest, script: repeat}
+          - {os: macos-26, script: repeat}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -25,4 +28,4 @@ jobs:
           RUSTUP_TOOLCHAIN: 1.100.1
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then python verify/pack.py; else python3 verify/pack.py; fi
+          if [[ "$RUNNER_OS" == "Windows" ]]; then python verify/${{ matrix.script }}.py; else python3 verify/${{ matrix.script }}.py; fi
