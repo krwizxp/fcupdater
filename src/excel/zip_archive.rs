@@ -1,3 +1,4 @@
+pub(super) use self::deflate::Inflater;
 use super::{
     ArchiveFingerprint, MAX_XLSX_PART_BYTES, PackagePart, PartRole, RawZipEntry, XLSX_PARTS,
     read_le_chunk,
@@ -56,7 +57,6 @@ const HASH_SIZE: usize = 0x4000;
 const LITERAL_LENGTH_SYMBOLS: usize = 286;
 const LENGTH_SYMBOLS: usize = 29;
 const LFH_LEN: usize = 30;
-// Limit match probes to offset the cost of emitting the Excel calculation chain.
 const MAX_CHAIN: usize = 4;
 const MAX_MATCH: usize = 258;
 const MIN_MATCH: usize = 3;
@@ -134,7 +134,7 @@ impl RawZipEntry {
         if bytes.len() != self.uncompressed_len || crc32_update(u32::MAX, bytes) != !self.crc32 {
             return Ok(false);
         }
-        let (original, _) = deflate::Inflater(&self.compressed, self.uncompressed_len).inflate()?;
+        let (original, _) = Inflater(&self.compressed, self.uncompressed_len).inflate()?;
         Ok(original == bytes)
     }
 }
@@ -175,26 +175,7 @@ impl StreamingZipWriter<'_> {
                 let comp = raw.compressed.len();
                 let comp_u32 = to_u32(comp, "ZIP 압축 크기")?;
                 let crc32 = raw.crc32;
-                let hdr_len = LFH_LEN
-                    .checked_add(part.name.len())
-                    .ok_or("ZIP local header 길이 계산 실패")?;
-                self.ensure_output_limit(
-                    hdr_len
-                        .checked_add(comp)
-                        .ok_or("ZIP entry 출력 크기 계산 실패")?,
-                    "ZIP entry 출력 크기",
-                )?;
-                self.prepare_header_buffer(hdr_len, "ZIP local header")?;
-                self.header_buffer.extend_from_slice(&LFH_SIG.to_le_bytes());
-                append_common_zip_fields(
-                    &mut self.header_buffer,
-                    crc32,
-                    comp_u32,
-                    uncomp_u32,
-                    part.name.len(),
-                )?;
-                self.header_buffer.extend_from_slice(part.name.as_bytes());
-                self.write_header_buffer("xlsx local header 쓰기 실패")?;
+                self.write_local_header(part.name, crc32, comp_u32, uncomp_u32, comp)?;
                 IoWrite::write_all(&mut self.file, &raw.compressed).map_err(|src| {
                     path_err("xlsx raw 압축 데이터 쓰기 실패", self.archive_path, src)
                 })?;
@@ -207,26 +188,7 @@ impl StreamingZipWriter<'_> {
                 let comp = plan.len();
                 let comp_u32 = to_u32(comp, "ZIP 압축 크기")?;
                 let crc32 = plan.crc32();
-                let hdr_len = LFH_LEN
-                    .checked_add(part.name.len())
-                    .ok_or("ZIP local header 길이 계산 실패")?;
-                self.ensure_output_limit(
-                    hdr_len
-                        .checked_add(comp)
-                        .ok_or("ZIP entry 출력 크기 계산 실패")?,
-                    "ZIP entry 출력 크기",
-                )?;
-                self.prepare_header_buffer(hdr_len, "ZIP local header")?;
-                self.header_buffer.extend_from_slice(&LFH_SIG.to_le_bytes());
-                append_common_zip_fields(
-                    &mut self.header_buffer,
-                    crc32,
-                    comp_u32,
-                    uncomp_u32,
-                    part.name.len(),
-                )?;
-                self.header_buffer.extend_from_slice(part.name.as_bytes());
-                self.write_header_buffer("xlsx local header 쓰기 실패")?;
+                self.write_local_header(part.name, crc32, comp_u32, uncomp_u32, comp)?;
                 let actual = plan.write_to(&mut self.file)?;
                 ensure_fmt!(
                     actual == comp,
@@ -305,6 +267,35 @@ impl StreamingZipWriter<'_> {
             .map_err(|src| path_err(context, self.archive_path, src))?;
         self.bytes_written = next;
         Ok(())
+    }
+    fn write_local_header(
+        &mut self,
+        name: &str,
+        crc32: u32,
+        comp_u32: u32,
+        uncomp_u32: u32,
+        comp: usize,
+    ) -> Result<()> {
+        let hdr_len = LFH_LEN
+            .checked_add(name.len())
+            .ok_or("ZIP local header 길이 계산 실패")?;
+        self.ensure_output_limit(
+            hdr_len
+                .checked_add(comp)
+                .ok_or("ZIP entry 출력 크기 계산 실패")?,
+            "ZIP entry 출력 크기",
+        )?;
+        self.prepare_header_buffer(hdr_len, "ZIP local header")?;
+        self.header_buffer.extend_from_slice(&LFH_SIG.to_le_bytes());
+        append_common_zip_fields(
+            &mut self.header_buffer,
+            crc32,
+            comp_u32,
+            uncomp_u32,
+            name.len(),
+        )?;
+        self.header_buffer.extend_from_slice(name.as_bytes());
+        self.write_header_buffer("xlsx local header 쓰기 실패")
     }
 }
 impl ZipEntry<'_> {
@@ -406,7 +397,7 @@ impl ZipEntry<'_> {
                 .ok_or("ZIP local record 끝 계산 실패")?
         };
         let (output, output_crc, raw) = if self.method == METHOD_DEFLATE {
-            let (inflated, crc) = deflate::Inflater(compressed, expected_len).inflate()?;
+            let (inflated, crc) = Inflater(compressed, expected_len).inflate()?;
             let retained = if retain_raw && self.flags == EXCEL_FLAGS {
                 let mut raw_bytes = vec_cap(comp_len, "ZIP raw 압축 데이터")?;
                 raw_bytes.extend_from_slice(compressed);

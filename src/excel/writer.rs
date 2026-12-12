@@ -1,7 +1,7 @@
 use super::{
-    CALC_CHAIN_PATH, CHANGE_LOG_SHEET_NAME, CHANGE_LOG_SHEET_PATH, CanonicalStyleMap,
-    FILTER_DATABASE_REF_PREFIX, MASTER_SHEET_NAME, MASTER_SHEET_PATH, SPREADSHEETML_NAMESPACE,
-    SaveVerification, canonical_excel_fragment, copy_text,
+    CHANGE_LOG_SHEET_NAME, CHANGE_LOG_SHEET_PATH, CanonicalStyleMap, FILTER_DATABASE_REF_PREFIX,
+    MASTER_SHEET_NAME, MASTER_SHEET_PATH, SPREADSHEETML_NAMESPACE, SaveVerification,
+    canonical_excel_fragment, copy_text,
     xlsx_container::{XlsxContainer, validate_spreadsheet_xml_document},
     xml::{XmlAttrScanner, XmlScanner, decode_xml_entities, extract_first_tag_text},
 };
@@ -216,55 +216,6 @@ impl SharedStringTable {
     }
 }
 impl Workbook {
-    fn calculation_chain(&self) -> Result<String> {
-        // The fixed inputs precede the fuel rows. K through W are in dependency
-        // order. Rank in column A depends on the entire T range, so emit it last.
-        let mut xml = str_cap(
-            self.master_sheet
-                .rows
-                .len()
-                .strict_mul(264)
-                .strict_add(self.change_log_sheet.rows.len().strict_mul(66))
-                .strict_add(512),
-            "calcChain",
-        )?;
-        xml.push_str(concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
-            "<calcChain xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
-        ));
-        let mut first = true;
-        let mut buf = NumBuffer::new();
-        let mut letters = [0_u8; 3];
-        for (sheet, id, ranks) in [
-            (&self.master_sheet, "1", false),
-            (&self.master_sheet, "1", true),
-            (&self.change_log_sheet, "2", false),
-        ] {
-            for (num, row) in (1..=MAX_A1_ROW).zip(&sheet.rows) {
-                for cell in row
-                    .cells
-                    .iter()
-                    .take(if ranks { 1 } else { row.cells.len() })
-                {
-                    if (cell.col == 1) != ranks || !cell.inner_xml.trim_start().starts_with("<f") {
-                        continue;
-                    }
-                    reserve_str(&mut xml, 32, "calcChain")?;
-                    xml.extend([
-                        "<c r=\"",
-                        col_name_into(cell.col, &mut letters)?,
-                        num.format_into(&mut buf),
-                        "\" i=\"",
-                        id,
-                        if first { "\" l=\"1\"/>" } else { "\"/>" },
-                    ]);
-                    first = false;
-                }
-            }
-        }
-        xml.push_str("</calcChain>");
-        Ok(xml)
-    }
     pub(crate) const fn change_log_sheet_mut(
         &mut self,
     ) -> (&mut Worksheet, &mut SharedStringTable) {
@@ -451,7 +402,6 @@ impl Workbook {
         filter_last_row: u32,
         cl_last_row: u32,
     ) -> Result<()> {
-        // Excel materializes the empty, styled cells of the merged note (A2:T2).
         for col in 2..=20 {
             Worksheet::get_or_create_cell_mut(&mut self.master_sheet.rows, col, 2)?.style =
                 Some(24);
@@ -461,8 +411,6 @@ impl Workbook {
         self.master_sheet.canonical_share_formulas(Sheet::Master)?;
         self.change_log_sheet
             .canonical_share_formulas(Sheet::ChangeLog)?;
-        self.container
-            .put_text(CALC_CHAIN_PATH, self.calculation_chain()?)?;
         let mut shared_count = 0_usize;
         for (ws, kind, path, last) in [
             (
@@ -509,7 +457,6 @@ impl Workbook {
         self.container.save(target_path, verification)
     }
     fn update_shared_string_catalog(&mut self) -> Result<()> {
-        // Literal strings use the SST. Formula string results stay in the cell.
         for ws in [&mut self.master_sheet, &mut self.change_log_sheet] {
             for cell in ws.rows.iter_mut().flat_map(|row| &mut row.cells) {
                 if cell.value_type == CellType::Str
@@ -1676,7 +1623,6 @@ fn canon_style(
         .copied()
         .flatten()
         .ok_or_else(|| fmt_err!("style 정규형 변환 불가: {style}"))?;
-    // Calc can assign identical font IDs to different scripts in the same template.
     Ok(match (sheet, row, col, mapped) {
         (Sheet::Master, 4..=13, Some(3), 15) => 5,
         (Sheet::Master, 4..=13, Some(1), 19) => 4,

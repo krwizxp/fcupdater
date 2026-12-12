@@ -1,12 +1,14 @@
 use super::{
     ArchiveFingerprint, CALC_CHAIN_PATH, CHANGE_LOG_SHEET_NAME, CanonicalStyleMap,
     MASTER_SHEET_NAME, PackagePart, PartRole, RawZipEntry, SPREADSHEETML_NAMESPACE,
-    SaveVerification, XLSX_PARTS, canonical_excel_fragment, matches_canonical_excel_fragment,
+    SaveVerification, XLSX_PARTS, canonical_excel_fragment,
     xml::{
         MAX_XML_NESTING_DEPTH, XmlAttrScanner, XmlScanner, XmlTag, decode_xml_entities,
         xml_misc_only,
     },
-    zip_archive::{ZIP_FINGERPRINT_BUFFER_BYTES, ZipOut, ZipPkg, archive_file_len, crc32_update},
+    zip_archive::{
+        Inflater, ZIP_FINGERPRINT_BUFFER_BYTES, ZipOut, ZipPkg, archive_file_len, crc32_update,
+    },
 };
 use crate::diagnostic::{
     AppError, Result, bail, bail_fmt, ensure, ensure_fmt, err, err_src, fmt_err, fmt_src, or_abort,
@@ -118,7 +120,9 @@ const WB_RELS: [RelSpec; 6] = [
     rel_s!(Some(CALC_CHAIN_PATH), "calcChain.xml", o "calcChain"),
 ];
 const SHEET_RELS: [RelSpec; 1] = [rel_s!(None, "../drawings/drawing1.xml", o "drawing")];
-const EXCEL_STYLES_XML: &str = include_str!("excel_styles.xml");
+
+const STYLE_DEFLATE: &[u8] = include_bytes!("style.deflate");
+const STYLE_LEN: usize = 27_649;
 const EXCEL_THEME_XML: &str = include_str!("excel_theme.xml");
 const EXCEL_CT_XML: &str = include_str!("excel_content_types.xml");
 const EXCEL_ROOT_RELS_XML: &str = include_str!("excel_root_rels.xml");
@@ -617,7 +621,25 @@ impl XlsxContainer {
             .is_some_and(Option::is_some)
     }
     pub(super) fn package_prepare_excel_output(&mut self) -> Result<CanonicalStyleMap> {
-        let (input_styles, canonical_styles) = self.prepare_style_map()?;
+        let (template_bytes, template_crc) = Inflater(STYLE_DEFLATE, STYLE_LEN).inflate()?;
+        ensure(
+            template_bytes.len() == STYLE_LEN && template_crc == 2_419_419_365,
+            "스타일 템플릿 오류",
+        )?;
+        let style_template =
+            str::from_utf8(&template_bytes).map_err(|src| err_src("스타일 UTF-8 오류", src))?;
+        let (input_styles, canonical_styles) = self.prepare_style_map(style_template)?;
+        if !canonical_styles {
+            let idx = part_index("xl/styles.xml");
+            let mut compressed = vec_cap(STYLE_DEFLATE.len(), "스타일 압축 데이터")?;
+            compressed.extend_from_slice(STYLE_DEFLATE);
+            *or_abort(self.parts.get_mut(idx)) = Some(template_bytes);
+            *or_abort(self.source_raw.get_mut(idx)) = Some(RawZipEntry {
+                compressed,
+                crc32: template_crc,
+                uncompressed_len: STYLE_LEN,
+            });
+        }
         let core_bytes = {
             let core_in = self.text("docProps/core.xml")?;
             let mut core_xml = str_cap(480, "core.xml")?;
@@ -640,7 +662,6 @@ impl XlsxContainer {
                     *slot = true;
                 }
             }
-            // Never carry editor names, timestamps or free-text document properties forward.
             core_xml.push_str("</cp:coreProperties>");
             core_xml.into_bytes()
         };
@@ -683,29 +704,26 @@ impl XlsxContainer {
                 "[Content_Types].xml" => Some(EXCEL_CT_XML),
                 "_rels/.rels" => Some(EXCEL_ROOT_RELS_XML),
                 "xl/_rels/workbook.xml.rels" => Some(EXCEL_WB_RELS_XML),
-                "xl/styles.xml" if !canonical_styles => Some(EXCEL_STYLES_XML),
                 "xl/theme/theme1.xml" => Some(EXCEL_THEME_XML),
                 _ => None,
             };
             match canon {
                 Some(xml) => {
-                    if slot
-                        .as_deref()
-                        .is_none_or(|cur| !matches_canonical_excel_fragment(cur, xml))
-                    {
-                        *slot = Some(canonical_excel_fragment(xml)?.into_bytes());
+                    let bytes = canonical_excel_fragment(xml)?.into_bytes();
+                    if slot.as_deref() != Some(bytes.as_slice()) {
+                        *slot = Some(bytes);
                         *raw_slot = None;
                     }
                 }
-                None if slot.is_none() && role == PartRole::Required => process::abort(),
+                None if slot.is_none() => process::abort(),
                 None => {}
             }
         }
         Ok(input_styles)
     }
-    fn prepare_style_map(&self) -> Result<(CanonicalStyleMap, bool)> {
+    fn prepare_style_map(&self, style_template: &str) -> Result<(CanonicalStyleMap, bool)> {
         let src_styles = self.text("xl/styles.xml")?;
-        if matches_canonical_excel_fragment(src_styles.as_bytes(), EXCEL_STYLES_XML) {
+        if src_styles == style_template {
             let mut mapping = vec_cap(27, "style mapping")?;
             mapping.extend((0..27_u32).map(Some));
             return Ok((mapping, true));
@@ -713,9 +731,9 @@ impl XlsxContainer {
         validate_spreadsheet_xml_document(src_styles, "styleSheet", "styles.xml", true, None)?;
         let src_xfs = style_entries(src_styles, "cellXfs", "xf")?;
         let cat = StyleCatalog {
-            ex_borders: style_entries(EXCEL_STYLES_XML, "borders", "border")?,
-            ex_fonts: style_entries(EXCEL_STYLES_XML, "fonts", "font")?,
-            ex_xfs: style_entries(EXCEL_STYLES_XML, "cellXfs", "xf")?,
+            ex_borders: style_entries(style_template, "borders", "border")?,
+            ex_fonts: style_entries(style_template, "fonts", "font")?,
+            ex_xfs: style_entries(style_template, "cellXfs", "xf")?,
             src_borders: style_entries(src_styles, "borders", "border")?,
             src_fonts: style_entries(src_styles, "fonts", "font")?,
         };
@@ -818,9 +836,6 @@ impl XlsxContainer {
                 if usize::from(key[3]) >= cat.src_borders.len() {
                     return None;
                 }
-                // Calc can split a font into Latin and CJK variants on each save.
-                // Match the complete formatting signature, not the cellXfs position.
-                // Latin and Korean variants may swap indices when the row order changes.
                 if key[1] >= 24
                     && font.contains(r#"<sz val="11"/>"#)
                     && font.contains(r#"<color theme="1"/>"#)

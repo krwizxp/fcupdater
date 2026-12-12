@@ -10,7 +10,7 @@ host=next(s.split()[1] for s in subprocess.check_output(['rustc','-vV'],text=Tru
 print('PLATFORM',host,platform.platform(),os.cpu_count(),flush=True)
 def sha(x):return hashlib.sha256(x).hexdigest()
 def prepare(nm,patches):
-    source=root/"baseline" if nm=="main" else root
+    source=root/"baseline" if nm.startswith("main") else root
     d=work/nm
     d.mkdir()
     for f in ['Cargo.toml','Cargo.lock','clippy.toml']:
@@ -79,15 +79,62 @@ initial=master.read_bytes()
 bookdir=work/'trial';bookdir.mkdir()
 book=bookdir/master.name
 paths={}
+import base64
+tool=Path(subprocess.check_output(['rustc','--print','sysroot'],text=True).strip())/'lib/rustlib'/host/'bin'/('llvm-profdata.exe' if win else 'llvm-profdata')
+def live(exe,mode):
+    book.write_bytes(initial)
+    for attempt in range(2):
+        r=subprocess.run([exe,'--verify'],cwd=bookdir,capture_output=True,timeout=210)
+        errors=re.findall(r'WinHttp[A-Za-z]+|HTTP [0-9]{3}|\b12[0-9]{3}\b|curl[^\n]{0,120}',r.stderr.decode('utf8','replace'))[:5]
+        print('LIVE',mode,attempt,r.returncode,errors,sha(book.read_bytes()),flush=True)
+        if r.returncode==0:
+            with zipfile.ZipFile(book) as z:
+                assert z.testzip()==None
+                assert len(ET.fromstring(z.read('xl/worksheets/sheet1.xml')).findall('.//{*}row'))>=884
+                if 'xlsx' in mode:assert not len(ET.fromstring(z.read('docProps/core.xml')))
+            return True
+        assert book.read_bytes()==initial
+        if attempt or not re.search(r'12002|\b28\b',str(errors)):break
+        time.sleep(4)
+    return False
+def trainprod():
+    for nm in ['main','xlsx']:
+        d=prepare(nm,[])
+        paths[nm]=d
+        if nm=='main':
+            shutil.copytree(root/'baseline/pgo',d/'pgo')
+            exe=build(d,'fcupdater',profile=True)
+        else:
+            raw=d/'counters';raw.mkdir();(d/'pgo').mkdir()
+            train=build(d,'fcupdater',env=dict(os.environ,RUSTFLAGS='-Cprofile-generate='+str(raw)))
+            if not live(train,'xlsx-instrumented'):return False
+            prof=d/'pgo'/(host+'.profdata')
+            subprocess.run([tool,'merge','-o',prof,*raw.glob('*.profraw')],check=True)
+            data=prof.read_bytes()
+            print('PGO',host,sha(data),len(data),flush=True)
+            blob=base64.b64encode(zlib.compress(data,9)).decode()
+            for i in range(0,len(blob),3000):print('PROFILE',i,blob[i:i+3000],flush=True)
+            exe=build(d,'fcupdater',profile=True)
+        package(d,exe)
+        if not live(exe,nm+'-release'):return False
+    return True
+can=os.environ.get('CAN_TRAIN')!='no'
+if not win:
+    for url in ['https://github.com/','https://www.opinet.co.kr/user/opdown/opDownload.do','https://nfl.opinet.co.kr/']:
+        for a in range(2):
+            rc=subprocess.run(['/usr/bin/curl','--tlsv1.2','--max-time','30','-sS','-o',os.devnull,url]).returncode
+            print('PROBE',url,rc,flush=True)
+            if rc!=28 or a:break
+            time.sleep(4)
+        if rc:can=False
+if win:assert host=='x86_64-pc-windows-msvc'
+ok=can and trainprod()
+print('LIVE_RESULT',ok,flush=True)
+if os.environ.get('LIVE_ONLY'):
+    sys.exit(0 if ok else 1)
+paths={}
 for nm in ['main','xlsx']:
-    paths[nm]=prepare(nm,[])
-    e=build(paths[nm],'fcupdater')
-    package(paths[nm],e)
-    if win:
-        book.write_bytes(initial)
-        r=subprocess.run([e,'--verify'],cwd=bookdir,capture_output=True,timeout=150)
-        print('LIVE_CHECK',nm,r.returncode,re.findall(r'WinHttp[A-Za-z]+|HTTP [0-9]{3}|\b12[0-9]{3}\b',r.stderr.decode('utf8','replace'))[:5],flush=True)
-        assert not r.returncode or book.read_bytes()==initial
+    paths[nm]=prepare(nm+'-replay',[])
 # Use an isolated, hash-locked parser/writer dependency to generate the BIFF fixtures.
 req=work/'requirements.txt'
 req.write_text('xlwt==1.3.0 --hash=sha256:a082260524678ba48a297d922cc385f58278b8aa68741596a87de01a9c628b2e\n')
@@ -118,7 +165,7 @@ for kind in ['same','high','low']:
     wb.save(str(work/(kind+'.xls')))
 tool=Path(subprocess.check_output(['rustc','--print','sysroot'],text=True).strip())/'lib/rustlib'/host/'bin'/('llvm-profdata.exe' if win else 'llvm-profdata')
 for nm in paths:
-    d=work/nm
+    d=paths[nm]
     subprocess.run(['git','apply','--whitespace=nowarn',str(assets/'replay.patch')],cwd=d,check=True)
     (d/'pgo').mkdir();(d/'raw').mkdir()
     train=build(d,'fcupdater',env=dict(os.environ,RUSTFLAGS='-Cprofile-generate='+str(d/'raw')))
@@ -164,7 +211,7 @@ for kind in ['same','high','low']:
         if nm=='main':cells=got
         else:
             assert cells==got and ref['main'][2:]==sig[2:]
-            with zipfile.ZipFile(book) as z:assert len(z.namelist())==12
+            with zipfile.ZipFile(book) as z:assert len(z.namelist())==11 and len(ET.fromstring(z.read("docProps/core.xml")))==0
             assert invoke(e,book.read_bytes(),kind,True)[0][0]==0
             checked()
         ref[nm]=sig
@@ -173,7 +220,7 @@ for kind in ['same','high','low']:
         sig,t=invoke(e,initial,kind,True)
         assert sig==ref[nm]
         return t
-    bench('final-'+kind,paths,100,trial)
+    bench('final-'+kind,paths,200,trial)
 # Exercise Calc-style explicit relationship declarations without an uploaded fixture.
 import io
 def variant(mime,backup):
@@ -194,3 +241,5 @@ for ty,backup,ok in [(mime,b'false',True),(mime,b'true',False),(b'wrong',b'false
     assert (rc==0)==ok
     if ok:checked()
 print('WORKBOOK explicit-relationships pass',flush=True)
+
+assert ok, 'live product PGO verification incomplete'

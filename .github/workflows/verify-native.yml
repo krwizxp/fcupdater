@@ -1,4 +1,4 @@
-name: XLSX compatibility and native timing
+name: Native XLSX release training, verification and timing
 on:
   push:
     branches: ['verify/native-20261212-kr']
@@ -26,11 +26,19 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libcurl4-openssl-dev
       - name: Install pinned Rust
-        run: rustup toolchain install 1.100.1 --profile minimal --component llvm-tools-preview --no-self-update
+        run: rustup toolchain install 1.100.1 --profile minimal --component llvm-tools-preview,clippy,rustfmt --no-self-update
+      - name: Strict native preflight
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./verify/pre.ps1
       - name: Compare local builds and verify outputs
         env:
           PYTHONUTF8: "1"
           RUSTUP_TOOLCHAIN: 1.100.1
         shell: bash
         run: |
+          rustc -Vv
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --frozen -- -D warnings
+          cargo test --frozen
           if [[ "$RUNNER_OS" == "Windows" ]]; then python verify/xlsx.py; else python3 verify/xlsx.py; fi

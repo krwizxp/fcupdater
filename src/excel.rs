@@ -63,7 +63,7 @@ const XLSX_PARTS: [(&str, PartRole, Option<&str>); 16] = [
     xp!("xl/styles.xml", Required, s "styles"),
     xp!("xl/sharedStrings.xml", Required, s "sharedStrings"),
     xp!("docProps/thumbnail.emf", InputOnly),
-    xp!(CALC_CHAIN_PATH, OptionalInput, s "calcChain"),
+    xp!(CALC_CHAIN_PATH, InputOnly, s "calcChain"),
     xp!("docProps/core.xml", Required, p "core-properties"),
     xp!("docProps/app.xml", Required, o "extended-properties"),
     xp!("docProps/custom.xml", InputOnly, o "custom-properties"),
@@ -110,16 +110,6 @@ fn copy_text(text: &str) -> Result<String> {
     let mut out = str_cap(text.len(), "텍스트 복사")?;
     out.push_str(text);
     Ok(out)
-}
-fn matches_canonical_excel_fragment(bytes: &[u8], source: &str) -> bool {
-    let trimmed = source.trim_suffix('\n');
-    let Some((first_line, remainder)) = trimmed.split_once('\n') else {
-        return bytes == trimmed.as_bytes();
-    };
-    bytes
-        .strip_prefix(first_line.as_bytes())
-        .and_then(|tail| tail.strip_prefix(b"\r\n"))
-        == Some(remainder.as_bytes())
 }
 fn read_le_chunk<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
     bytes.get(offset..)?.first_chunk::<N>().copied()

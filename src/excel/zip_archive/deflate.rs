@@ -134,7 +134,7 @@ struct HuffmanBuildState {
     max_symbol: u16,
     parents: [u16; NODE_CAP],
 }
-pub(super) struct Inflater<'bytes>(pub &'bytes [u8], pub usize);
+pub(in crate::excel) struct Inflater<'bytes>(pub &'bytes [u8], pub usize);
 struct InflateState<'bytes> {
     expected_len: usize,
     output: Vec<u8>,
@@ -331,7 +331,7 @@ impl DecodeHuffman {
     }
 }
 impl Inflater<'_> {
-    pub(super) fn inflate(self) -> Result<(Vec<u8>, u32)> {
+    pub(in crate::excel) fn inflate(self) -> Result<(Vec<u8>, u32)> {
         let mut state = InflateState {
             expected_len: self.1,
             output: vec_cap(self.1, "deflate 출력")?,
