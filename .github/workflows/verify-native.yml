@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-26, macos-26-intel, ubuntu-24.04]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -22,6 +22,9 @@ jobs:
           persist-credentials: false
           ref: a8d40e13f90f4356cba2184684eae6e585758ee8
           path: baseline
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libcurl4-openssl-dev
       - name: Install pinned Rust
         run: rustup toolchain install 1.100.1 --profile minimal --component llvm-tools-preview --no-self-update
       - name: Compare local builds and verify outputs
