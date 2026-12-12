@@ -56,7 +56,8 @@ const HASH_SIZE: usize = 0x4000;
 const LITERAL_LENGTH_SYMBOLS: usize = 286;
 const LENGTH_SYMBOLS: usize = 29;
 const LFH_LEN: usize = 30;
-const MAX_CHAIN: usize = 16;
+// Limit match probes to offset the cost of emitting the Excel calculation chain.
+const MAX_CHAIN: usize = 4;
 const MAX_MATCH: usize = 258;
 const MIN_MATCH: usize = 3;
 const LFH_SIG: u32 = 0x0403_4b50;

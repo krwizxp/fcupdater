@@ -814,13 +814,27 @@ impl XlsxContainer {
                 {
                     return None;
                 }
-                if usize::from(key[1]) >= cat.src_fonts.len()
-                    || usize::from(key[3]) >= cat.src_borders.len()
-                {
+                let font = *cat.src_fonts.get(usize::from(key[1]))?;
+                if usize::from(key[3]) >= cat.src_borders.len() {
                     return None;
                 }
                 // Calc can split a font into Latin and CJK variants on each save.
                 // Match the complete formatting signature, not the cellXfs position.
+                // Latin and Korean variants may swap indices when the row order changes.
+                if key[1] >= 24
+                    && font.contains(r#"<sz val="11"/>"#)
+                    && font.contains(r#"<color theme="1"/>"#)
+                {
+                    if font.contains(r#"<family val="3"/>"#)
+                        && font.contains(r#"<charset val="129"/>"#)
+                    {
+                        key[1] = 33;
+                    } else if font.contains(r#"<family val="2"/>"#) {
+                        key[1] = 32;
+                    } else {
+                        return None;
+                    }
+                }
                 Some(match key {
                     [164, 0, 0, 0, 0, 0] => 0,
                     [164, 7, 0, 0, 63, 13] => 1,
@@ -833,14 +847,14 @@ impl XlsxContainer {
                     [171, 25 | 27, 0, 10, 0, 111] => 8,
                     [164, 24 | 29 | 33, 31, 10, 63, 111] => 9,
                     [164, 24, 31, 12, 0, 111] | [164, 29, 31, 11, 0, 111] => 10,
-                    [164, 0 | 32 | 35 | 37, 0, 10, 0, 111] => 11,
+                    [164, 0 | 32, 0, 10, 0, 111] => 11,
                     [166, 0, 0, 10, 63, 111] => 12,
                     [169, 0, 0, 10, 63, 111] => 13,
                     [166, 0, 0, 10, 63, 47] => 14,
-                    [164, 28 | 33 | 36, 0, 10, 0, 111] => 15,
+                    [164, 28 | 33, 0, 10, 0, 111] => 15,
                     [164, 7, 0, 0, 63, 29] => 16,
                     [166, 0, 0, 12, 63, 47] | [164 | 166, 27, 0, 0, 63, 29] => 17,
-                    [164, 0 | 32 | 37, 0, 10, 0, 79] => 18,
+                    [164, 0 | 32, 0, 10, 0, 79] => 18,
                     [164, 0 | 32, 0, 10, 0, 175] => 19,
                     [172, 7 | 34, 0, 10, 0, 79] => 20,
                     [173, 7, 0, 10, 0, 239] => 21,

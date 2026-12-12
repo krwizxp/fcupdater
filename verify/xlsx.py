@@ -173,4 +173,24 @@ for kind in ['same','high','low']:
         sig,t=invoke(e,initial,kind,True)
         assert sig==ref[nm]
         return t
-    bench('xlsx-'+kind,paths,100,trial)
+    bench('final-'+kind,paths,100,trial)
+# Exercise Calc-style explicit relationship declarations without an uploaded fixture.
+import io
+def variant(mime,backup):
+    dest=io.BytesIO()
+    with zipfile.ZipFile(master) as src,zipfile.ZipFile(dest,'w',compression=8) as out:
+        for name in src.namelist():
+            data=src.read(name)
+            if name=='[Content_Types].xml':
+                data=data.replace(b'</Types>',b'<Override PartName="/xl/_rels/workbook.xml.rels" ContentType="'+mime+b'"/></Types>')
+            if name=='xl/workbook.xml':
+                data=data.replace(b'<workbookPr/>',b'<workbookPr date1904="false" backupFile="'+backup+b'" showObjects="all"/>')
+            out.writestr(name,data)
+    return dest.getvalue()
+mime=b'application/vnd.openxmlformats-package.relationships+xml'
+for ty,backup,ok in [(mime,b'false',True),(mime,b'true',False),(b'wrong',b'false',False)]:
+    src=variant(ty,backup)
+    rc=invoke(paths['xlsx'],src,'same',True)[0][0]
+    assert (rc==0)==ok
+    if ok:checked()
+print('WORKBOOK explicit-relationships pass',flush=True)
