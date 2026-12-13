@@ -44,7 +44,6 @@ const CL_SUFFIX: &str = include_str!("excel_sheet2_suffix.xml");
 const CALC_EXT_XML: &str = concat!(
     "<extLst>",
     "<ext uri=\"{B58B0392-4F1F-4190-BB64-5DF3571DCE5F}\" xmlns:xcalcf=\"http://schemas.microsoft.com/office/spreadsheetml/2018/calcfeatures\"><xcalcf:calcFeatures><xcalcf:feature name=\"microsoft.com:RD\"/><xcalcf:feature name=\"microsoft.com:Single\"/><xcalcf:feature name=\"microsoft.com:FV\"/><xcalcf:feature name=\"microsoft.com:CNMTM\"/><xcalcf:feature name=\"microsoft.com:LET_WF\"/><xcalcf:feature name=\"microsoft.com:LAMBDA_WF\"/><xcalcf:feature name=\"microsoft.com:ARRAYTEXT_WF\"/></xcalcf:calcFeatures></ext>",
-    "<ext uri=\"{D14903EA-33C4-47F7-8F05-3474C54BE107}\" xmlns:xlwcv=\"http://schemas.microsoft.com/office/spreadsheetml/2024/workbookCompatibilityVersion\"><xlwcv:version setVersion=\"1\"/></ext>",
     "<ext uri=\"{7626C862-2A13-11E5-B345-FEFF819CDC9F}\" xmlns:loext=\"http://schemas.libreoffice.org/\"><loext:extCalcPr stringRefSyntax=\"CalcA1ExcelA1\"/></ext>",
     "</extLst>",
 );
@@ -403,6 +402,10 @@ impl Workbook {
         filter_last_row: u32,
         cl_last_row: u32,
     ) -> Result<()> {
+        for col in 2..=20 {
+            Worksheet::get_or_create_cell_mut(&mut self.master_sheet.rows, col, 2)?.style =
+                Some(24);
+        }
         self.update_shared_string_catalog()?;
         self.request_recalculation_caches()?;
         self.master_sheet.canonical_share_formulas(Sheet::Master)?;
@@ -439,13 +442,13 @@ impl Workbook {
         let mut wb = str_cap(cap, "workbook XML")?;
         wb.extend([
             WB_OPEN_XML,
-            "<workbookPr/><bookViews><workbookView/></bookViews>",
+            "<workbookPr/><bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"0\" windowHeight=\"0\"/></bookViews>",
             "<sheets><sheet name=\"유류비\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"변경내역\" sheetId=\"2\" r:id=\"rId2\"/></sheets><definedNames><definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">",
             FILTER_DATABASE_REF_PREFIX,
         ]);
         push_dec!(&mut wb, filter_last_row);
         wb.extend([
-            "</definedName></definedNames><calcPr/>",
+            "</definedName></definedNames><calcPr calcId=\"191028\"/>",
             CALC_EXT_XML,
             "</workbook>",
         ]);
@@ -454,6 +457,17 @@ impl Workbook {
         self.container.save(target_path, verification)
     }
     fn update_shared_string_catalog(&mut self) -> Result<()> {
+        for ws in [&mut self.master_sheet, &mut self.change_log_sheet] {
+            for cell in ws.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                if cell.value_type == CellType::Str
+                    && let Some(text) = simple_v(&cell.inner_xml)
+                {
+                    cell.value_type =
+                        CellType::Sst(self.shared_strings.intern(&decode_xml_entities(text)?)?);
+                    cell.inner_xml.clear();
+                }
+            }
+        }
         let count = self.shared_strings.entries.len();
         self.shared_strings.index = HashMap::new();
         let mut map = vec_cap(count, "SST 변환표")?;
@@ -548,19 +562,25 @@ impl WorksheetParser<'_> {
                     return Some((ref_tx, style_tx, type_tx, "", true, advance));
                 }
                 let after_open = after_type.strip_prefix('>')?;
-                let close = after_open.find("</c>")?;
-                let fast_body = or_abort(after_open.get(..close));
-                (fast_body.is_empty()
-                    || simple_v(fast_body).is_some()
-                    || simple_shared_follower(fast_body).is_some())
-                .then(|| {
-                    let advance = rest
-                        .len()
-                        .strict_sub(after_open.len())
-                        .strict_add(close)
-                        .strict_add(4);
-                    (ref_tx, style_tx, type_tx, fast_body, false, advance)
-                })
+                let follower = shared_formula_prefix(after_open);
+                let tail = follower.map_or(after_open, |(_, suffix)| suffix);
+                let close = if let Some(value) = tail.strip_prefix("<v>") {
+                    value.get(value.find('<')?..)?.strip_prefix("</v>")?
+                } else if follower.is_some() {
+                    tail.strip_prefix("<v/>")?
+                } else {
+                    tail
+                };
+                let remaining = close.strip_prefix("</c>")?;
+                let fast_body = after_open.get(..after_open.len().strict_sub(close.len()))?;
+                Some((
+                    ref_tx,
+                    style_tx,
+                    type_tx,
+                    fast_body,
+                    false,
+                    rest.len().strict_sub(remaining.len()),
+                ))
             })();
             let (ref_val, style_val, type_val, body, self_closing) =
                 if let Some((ref_tx, style_tx, type_tx, fast_body, fast_sc, advance)) = fast {
@@ -1439,6 +1459,14 @@ impl Worksheet {
         for (row_num, row) in (1_u32..=MAX_A1_ROW).zip(&self.rows) {
             let row_tx = row_num.format_into(&mut row_buf);
             out.extend(["<row r=\"", row_tx, "\"", &row.attrs_xml]);
+            let descent = match (sheet, row_num) {
+                (Sheet::ChangeLog, 3) => "0.25",
+                (Sheet::ChangeLog, _) | (Sheet::Master, 1) => "0.2",
+                (Sheet::Master, _) if row_num > last_data_row => "0.2",
+                (Sheet::Master, _) if row.cells.iter().any(|cell| cell.style == Some(17)) => "0.3",
+                (Sheet::Master, _) => "0.25",
+            };
+            out.extend([" x14ac:dyDescent=\"", descent, "\""]);
             if row.cells.is_empty() {
                 out.push_str("/>");
                 continue;
@@ -1590,16 +1618,22 @@ fn canon_style(
         && let Some(column) = col
     {
         match (row, column) {
-            (1, 1..=7) => return Ok(24),
-            (2, 1) => return Ok(25),
-            (3, 1..=2) => return Ok(22),
+            (1, 1..=7) => return Ok(22),
+            (2, 1) => return Ok(23),
+            (3, 1..=2) => return Ok(25),
             _ => {}
         }
     }
-    map.get(style as usize)
+    let mapped = map
+        .get(style as usize)
         .copied()
         .flatten()
-        .ok_or_else(|| fmt_err!("style 정규형 변환 불가: {style}"))
+        .ok_or_else(|| fmt_err!("style 정규형 변환 불가: {style}"))?;
+    Ok(match (sheet, row, col, mapped) {
+        (Sheet::Master, 4..=13, Some(3), 15) => 5,
+        (Sheet::Master, 4..=13, Some(1), 19) => 4,
+        _ => mapped,
+    })
 }
 #[inline]
 fn col_name_into(mut col: u32, buf: &mut [u8; 3]) -> Result<&str> {
@@ -1901,13 +1935,16 @@ fn scan_quoted_ascii(text: &str) -> Option<(&str, &str)> {
             )
         })
 }
-fn simple_shared_follower(inner: &str) -> Option<&str> {
+fn shared_formula_prefix(inner: &str) -> Option<(&str, &str)> {
     let rest = inner.strip_prefix("<f t=\"shared\" si=\"")?;
-    let (si_tx, after_f) = rest.split_once("\"/>")?;
-    (!si_tx.is_empty()
-        && si_tx.bytes().all(|byte| byte.is_ascii_digit())
-        && (after_f == "<v/>" || simple_v(after_f).is_some()))
-    .then_some(si_tx)
+    let (si_tx, tail) = rest.split_once('"')?;
+    let after_f = tail.strip_prefix("/>")?;
+    (!si_tx.is_empty() && si_tx.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((si_tx, after_f))
+}
+fn simple_shared_follower(inner: &str) -> Option<&str> {
+    let (si_tx, after_f) = shared_formula_prefix(inner)?;
+    (after_f == "<v/>" || simple_v(after_f).is_some()).then_some(si_tx)
 }
 fn simple_v(inner: &str) -> Option<&str> {
     inner
