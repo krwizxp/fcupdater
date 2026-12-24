@@ -120,7 +120,6 @@ const WB_RELS: [RelSpec; 6] = [
     rel_s!(Some(CALC_CHAIN_PATH), "calcChain.xml", o "calcChain"),
 ];
 const SHEET_RELS: [RelSpec; 1] = [rel_s!(None, "../drawings/drawing1.xml", o "drawing")];
-
 const STYLE_DEFLATE: &[u8] = include_bytes!("style.deflate");
 const STYLE_LEN: usize = 27_649;
 const EXCEL_THEME_XML: &str = include_str!("excel_theme.xml");

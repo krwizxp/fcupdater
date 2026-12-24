@@ -3,7 +3,7 @@ use super::{
     ResponseHeaders, checked_http_buffer_len, download_error_with_source,
 };
 use crate::diagnostic::{AppError as DownloadError, fmt_err, fmt_src, or_abort, reserve};
-use alloc::{borrow::Cow, string::String, vec::Vec};
+use alloc::vec::Vec;
 use core::{
     ffi::{CStr, c_char, c_long, c_uint, c_void},
     mem::{self, DropGuard},
@@ -194,13 +194,13 @@ impl Client {
                     (sc == CURLE_OK).ok_or_else(|| curl_error("curl_easy_getinfo scheme", sc))?;
                     let scheme_ptr = NonNull::new(scheme).ok_or("curl 최종 scheme 비어 있음")?;
                     // SAFETY: libcurl returns a NUL-terminated scheme string owned by the easy handle.
-                    let scheme_bytes = unsafe { CStr::from_ptr(scheme_ptr.as_ptr()) }.to_bytes();
-                    scheme_bytes.eq_ignore_ascii_case(b"https").ok_or_else(|| {
-                        fmt_err!(
-                            "curl 최종 scheme 비HTTPS: {}",
-                            String::from_utf8_lossy(scheme_bytes)
-                        )
-                    })?;
+                    let actual_scheme = unsafe { CStr::from_ptr(scheme_ptr.as_ptr()) };
+                    actual_scheme
+                        .to_bytes()
+                        .eq_ignore_ascii_case(b"https")
+                        .ok_or_else(|| {
+                            fmt_err!("curl 최종 scheme 비HTTPS: {}", actual_scheme.display())
+                        })?;
                     let mut raw_status = c_long::default();
                     // SAFETY: raw_status is a valid output pointer for 0x20_0002.
                     let rc = unsafe {
@@ -222,10 +222,7 @@ impl Client {
                     if let Ok(msg) = CStr::from_bytes_until_nul(&err_buf)
                         && !msg.is_empty()
                     {
-                        fmt_err!(
-                            "curl_easy_perform 실패: {} ({perform_code})",
-                            msg.to_string_lossy()
-                        )
+                        fmt_err!("curl_easy_perform 실패: {} ({perform_code})", msg.display())
                     } else {
                         curl_error("curl_easy_perform", perform_code)
                     },
@@ -289,14 +286,12 @@ impl CurlHeaderCapture {
         }
         if let Some(block) = self.current_block.as_mut()
             && block.error.is_none()
-            && let trimmed = line.trim_ascii()
-            && let Some(colon) = trimmed.iter().position(|&ch| ch == b':')
+            && let Some((raw_name, value)) = line.trim_ascii().split_once(|&ch| ch == b':')
         {
-            let (raw_name, tail) = trimmed.split_at(colon);
             let name = raw_name.trim_ascii();
             let is_cl = name.eq_ignore_ascii_case(b"Content-Length");
             if is_cl || name.eq_ignore_ascii_case(b"Set-Cookie") {
-                let raw_val = or_abort(tail.get(1..)).trim_ascii();
+                let raw_val = value.trim_ascii();
                 let res = str::from_utf8(raw_val)
                     .map_err(|src| download_error_with_source("HTTP header UTF-8 실패", src))
                     .and_then(|val| {
@@ -320,12 +315,12 @@ fn curl_error(context: &str, code: CurlCode) -> DownloadError {
     // SAFETY: curl_easy_strerror returns either null or a static NUL-terminated message for code.
     let raw_ptr = unsafe { curl_easy_strerror(code) };
     let msg = if raw_ptr.is_null() {
-        Cow::Borrowed("unknown curl error")
+        c"unknown curl error"
     } else {
         // SAFETY: libcurl guarantees a valid NUL-terminated string for non-null strerror results.
-        unsafe { CStr::from_ptr(raw_ptr) }.to_string_lossy()
+        unsafe { CStr::from_ptr(raw_ptr) }
     };
-    fmt_err!("{context} 실패: {msg} ({code})")
+    fmt_err!("{context} 실패: {} ({code})", msg.display())
 }
 fn nul_buf<'buffer>(
     out: &'buffer mut Vec<u8>,
