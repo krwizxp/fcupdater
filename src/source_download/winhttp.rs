@@ -241,6 +241,7 @@ impl Client {
         }
         Ok(body)
     }
+    #[optimize(size)]
     pub(super) fn request(
         &mut self,
         req_body: Option<&[u8]>,

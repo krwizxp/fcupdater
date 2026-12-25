@@ -35,6 +35,7 @@ const HELP_TEXT: &str = concat!(
     env!("CARGO_PKG_NAME"),
     " [--verify]\n\n고정 동작:\n  마스터: fuel_cost_chungcheong.xlsx 직접 현행화\n  소스: Opinet 현재 판매가격(주유소) 자동 다운로드 .xls\n  변경내역 시트: 항상 갱신\n  저장 검증: 기본 생략 (--verify 사용 시 수행)\n\n옵션:\n  -h, --help               도움말\n  --verify                 저장 후 임시 XLSX를 재열어 검증한 뒤 승격\n  --version                버전"
 );
+#[optimize(size)]
 fn main() -> Result<()> {
     let mut out = stdout().lock();
     let mut raw_args = env::args_os().skip(1);
