@@ -178,6 +178,7 @@ impl UpdateRun<'_> {
         }
         Ok(())
     }
+    #[optimize(size)]
     fn print_update_summary<'source>(
         &mut self,
         changes: &[ChangeRow<'source>],

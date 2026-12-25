@@ -7,9 +7,20 @@ use crate::diagnostic::{
     AppError, Result, bail_fmt, ensure, ensure_fmt, err, err_src, fmt_err, or_abort, path_err,
     reserve, vec_cap,
 };
+#[cfg(target_arch = "aarch64")]
+use core::arch::aarch64::__crc32d;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{
+    __m128i, _mm_clmulepi64_si128, _mm_cvtsi32_si128, _mm_extract_epi64, _mm_set_epi64x,
+    _mm_xor_si128,
+};
 use core::mem;
+#[cfg(target_arch = "aarch64")]
+use std::arch::is_aarch64_feature_detected;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::Permissions;
+#[cfg(target_arch = "x86_64")]
+use std::is_x86_feature_detected;
 use std::{
     fs::File,
     io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as IoWrite},
@@ -731,11 +742,61 @@ pub(super) fn archive_file_len(file: &File, archive_path: &Path) -> Result<usize
     );
     Ok(len)
 }
-#[inline]
-fn crc32_table_value(table_index: usize, byte: u8) -> u32 {
-    *or_abort(or_abort(CRC32_TABLES.get(table_index)).get(usize::from(byte)))
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+fn crc32_arm(initial: u32, bytes: &[u8]) -> u32 {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let mut crc = initial;
+    for &chunk in chunks {
+        crc = __crc32d(crc, u64::from_le_bytes(chunk));
+    }
+    crc32_scalar(crc, tail)
 }
-pub(super) fn crc32_update(initial: u32, bytes: &[u8]) -> u32 {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse4.1")]
+fn crc32_pclmul(initial: u32, bytes: &[u8]) -> u32 {
+    let (lanes, tail_bytes) = bytes.as_chunks::<16>();
+    let (quads, rem_lanes) = lanes.as_chunks::<4>();
+    let Some((&[first0, first1, first2, first3], rest_quads)) = quads.split_first() else {
+        return crc32_scalar(initial, bytes);
+    };
+    let mut x0 = _mm_xor_si128(
+        load_crc32_lane(first0),
+        _mm_cvtsi32_si128(initial.cast_signed()),
+    );
+    let mut x1 = load_crc32_lane(first1);
+    let mut x2 = load_crc32_lane(first2);
+    let mut x3 = load_crc32_lane(first3);
+    let k1k2 = _mm_set_epi64x(
+        0x0001_5444_2bd4_u64.cast_signed(),
+        0x0001_c6e4_1596_u64.cast_signed(),
+    );
+    for &[lane0, lane1, lane2, lane3] in rest_quads {
+        x0 = fold_crc32_lane(x0, k1k2, load_crc32_lane(lane0));
+        x1 = fold_crc32_lane(x1, k1k2, load_crc32_lane(lane1));
+        x2 = fold_crc32_lane(x2, k1k2, load_crc32_lane(lane2));
+        x3 = fold_crc32_lane(x3, k1k2, load_crc32_lane(lane3));
+    }
+    let k3k4 = _mm_set_epi64x(
+        0x0001_7519_97d0_u64.cast_signed(),
+        0x0000_ccaa_009e_u64.cast_signed(),
+    );
+    x1 = fold_crc32_lane(x0, k3k4, x1);
+    x2 = fold_crc32_lane(x1, k3k4, x2);
+    x3 = fold_crc32_lane(x2, k3k4, x3);
+    for &lane in rem_lanes {
+        x3 = fold_crc32_lane(x3, k3k4, load_crc32_lane(lane));
+    }
+    let low_bytes = _mm_extract_epi64::<0>(x3).cast_unsigned().to_le_bytes();
+    let high_bytes = _mm_extract_epi64::<1>(x3).cast_unsigned().to_le_bytes();
+    let crc = crc32_scalar(crc32_scalar(0, &low_bytes), &high_bytes);
+    if tail_bytes.is_empty() {
+        crc
+    } else {
+        crc32_scalar(crc, tail_bytes)
+    }
+}
+fn crc32_scalar(initial: u32, bytes: &[u8]) -> u32 {
     let (mut crc, mut remaining) = (initial, bytes);
     while let Some((chunk, tail)) = remaining.split_first_chunk::<8>() {
         let [b0, b1, b2, b3, b4, b5, b6, b7] = *chunk;
@@ -754,6 +815,61 @@ pub(super) fn crc32_update(initial: u32, bytes: &[u8]) -> u32 {
         let [table_index, ..] = (value ^ u32::from(byte)).to_le_bytes();
         (value >> 8_u8) ^ crc32_table_value(0, table_index)
     })
+}
+#[inline]
+fn crc32_table_value(table_index: usize, byte: u8) -> u32 {
+    *or_abort(or_abort(CRC32_TABLES.get(table_index)).get(usize::from(byte)))
+}
+pub(super) fn crc32_update(initial: u32, bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 64
+        && is_x86_feature_detected!("pclmulqdq")
+        && is_x86_feature_detected!("sse4.1")
+    {
+        // SAFETY: `pclmulqdq` and `sse4.1` support were verified above.
+        return unsafe { crc32_pclmul(initial, bytes) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 8 && is_aarch64_feature_detected!("crc") {
+        // SAFETY: ARMv8 `crc` feature support was verified above.
+        return unsafe { crc32_arm(initial, bytes) };
+    }
+    crc32_scalar(initial, bytes)
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse4.1")]
+fn fold_crc32_lane(state: __m128i, constants: __m128i, next: __m128i) -> __m128i {
+    let low = _mm_clmulepi64_si128::<0x10>(state, constants);
+    let high = _mm_clmulepi64_si128::<0x01>(state, constants);
+    _mm_xor_si128(_mm_xor_si128(low, high), next)
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sse2")]
+fn load_crc32_lane(chunk: [u8; 16]) -> __m128i {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = chunk;
+    _mm_set_epi64x(
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]).cast_signed(),
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]).cast_signed(),
+    )
 }
 fn read_archive_range(
     file: &mut File,

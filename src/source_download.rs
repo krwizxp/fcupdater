@@ -176,6 +176,7 @@ impl SourceDownload {
             HttpHost::Netfunnel => self.cookie_jars.1.add_cookie(name, value),
         }
     }
+    #[optimize(size)]
     fn fetch_netfunnel_ticket(&mut self, action_id: &str) -> DownloadResult<String> {
         let (mut cur_key, mut cur_ttl): (Option<String>, Option<u32>) = (None, None);
         for _ in 0_usize..20_usize {
@@ -252,6 +253,7 @@ impl SourceDownload {
             }
         }
     }
+    #[optimize(size)]
     pub(crate) fn refresh_source(mut self) -> DownloadResult<Vec<u8>> {
         (|| -> DownloadResult<Vec<u8>> {
             let body = self.send_request(
@@ -370,6 +372,7 @@ impl SourceDownload {
         retain_substr(&mut text, range);
         Ok(text)
     }
+    #[optimize(size)]
     fn send_request(
         &mut self,
         (host, host_name, path): (HttpHost, &'static str, &str),

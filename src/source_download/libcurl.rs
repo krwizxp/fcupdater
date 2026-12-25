@@ -78,6 +78,7 @@ impl Drop for EasyHandle {
     }
 }
 impl Client {
+    #[optimize(size)]
     pub(super) fn request(
         &mut self,
         req_body: Option<&[u8]>,
@@ -349,7 +350,7 @@ unsafe extern "C" fn write_callback(
     };
     let (Some(head), Some(mut target_ptr)) = (
         NonNull::new(ptr.cast::<u8>()),
-        NonNull::new(userdata.cast::<CurlWriteTarget<'_>>()),
+        NonNull::new(userdata).and_then(NonNull::try_cast_aligned::<CurlWriteTarget<'_>>),
     ) else {
         return 0;
     };
