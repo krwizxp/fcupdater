@@ -237,6 +237,7 @@ volatile_composites = "warn"
 while_float = "warn"
 wildcard_enum_match_arm = "warn"
 [profile.release]
+trim-paths = "object"
 codegen-units = 1
 lto = "fat"
 panic = "abort"
