@@ -146,7 +146,6 @@ impl BitReader<'_> {
         let val = self
             .try_peek_bits(count)
             .ok_or("deflate bitstream 조기 종료")?;
-        ensure(count <= self.bit_count, "deflate bit buffer 소비 범위 오류")?;
         self.bit_buffer >>= u32::from(count);
         self.bit_count = self.bit_count.strict_sub(count);
         Ok(val)
@@ -526,16 +525,17 @@ impl DynamicFrequencies {
                 ))
                 .strict_add(usize::from(extra));
         }
+        let cost = |freq: u32, code: u32, extra: u8| {
+            (freq as usize)
+                .strict_mul(usize::from(code.to_le_bytes()[2]).strict_add(usize::from(extra)))
+        };
         for (sym, (&freq, &code)) in self.literal.iter().zip(&plan.literal_huffman).enumerate() {
             let extra = sym
                 .checked_sub(257)
                 .and_then(|idx| LEN_EXTRA.get(idx))
                 .copied()
                 .unwrap_or(0);
-            bits = bits.strict_add(
-                (freq as usize)
-                    .strict_mul(usize::from(code.to_le_bytes()[2]).strict_add(usize::from(extra))),
-            );
+            bits = bits.strict_add(cost(freq, code, extra));
         }
         for ((&freq, &code), &extra) in self
             .distance
@@ -543,10 +543,7 @@ impl DynamicFrequencies {
             .zip(&plan.distance_huffman)
             .zip(&DIST_EXTRA)
         {
-            bits = bits.strict_add(
-                (freq as usize)
-                    .strict_mul(usize::from(code.to_le_bytes()[2]).strict_add(usize::from(extra))),
-            );
+            bits = bits.strict_add(cost(freq, code, extra));
         }
         bits
     }
@@ -886,8 +883,7 @@ impl DeflateWorkspace {
                 let max_len = bytes.len().strict_sub(pos).min(MAX_MATCH);
                 let nice_len = 128_usize.min(max_len);
                 let (mut best_tail, mut chain_len) = (None, 0_usize);
-                while cand != usize::MAX && cand >= min_cand && cand < pos && chain_len < MAX_CHAIN
-                {
+                while cand >= min_cand && cand < pos && chain_len < MAX_CHAIN {
                     let Some(rem) = budget.checked_sub(1) else {
                         return Ok(None);
                     };
@@ -1040,12 +1036,10 @@ fn build_huffman_lengths(
         next_node = next_node.strict_add(1);
         state.heap_down(1);
     }
-    state.heap_max = state.heap_max.strict_sub(1);
-    *at_mut(&mut state.heap, state.heap_max) = at(&state.heap, 1);
     let max_len = usize::from(max_bits);
     let (mut len_counts, mut node_lens, mut overflow) =
         ([0_usize; MAX_BITS + 1], [0_u8; NODE_CAP], 0_usize);
-    for &node in or_abort(state.heap.get(state.heap_max.strict_add(1)..node_cap)) {
+    for &node in or_abort(state.heap.get(state.heap_max..node_cap)) {
         let ni = usize::from(node);
         let mut len =
             usize::from(at(&node_lens, usize::from(at(&state.parents, ni)))).strict_add(1);

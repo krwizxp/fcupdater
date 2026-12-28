@@ -56,7 +56,7 @@ const ERR_HDR_NOT_FOUND: u32 = 12_150;
 const ERR_INVALID_OPT: u32 = 12_009;
 const FLAG_TLS1_2: u32 = 0x0000_0800;
 const OPT_SECURE_PROTOS: u32 = 84;
-const READ_BUF_BYTES: usize = 64 * 1024;
+const READ_BUF_BYTES: u32 = 64 * 1024;
 const SESSION_OPTS: [(u32, &str, Option<u32>); 3] = [
     (
         144,
@@ -151,9 +151,6 @@ impl Client {
         if first.is_none() {
             *first = Some((handle, host));
         } else {
-            if second.is_some() {
-                *first = second.take();
-            }
             *second = Some((handle, host));
         }
         Ok(connect)
@@ -204,13 +201,13 @@ impl Client {
             Some(cap) => vec_cap(cap, "응답 본문")?,
             None => Vec::new(),
         };
-        if self.read_buffer.capacity() < READ_BUF_BYTES {
+        if self.read_buffer.capacity() < READ_BUF_BYTES as usize {
             reserve(
-                self.read_buffer.try_reserve_exact(READ_BUF_BYTES),
+                self.read_buffer.try_reserve_exact(READ_BUF_BYTES as usize),
                 "read 버퍼",
             )?;
         }
-        self.read_buffer.resize(READ_BUF_BYTES, 0);
+        self.read_buffer.resize(READ_BUF_BYTES as usize, 0);
         loop {
             ensure(
                 started.elapsed() < Duration::from_mins(1),
@@ -222,7 +219,7 @@ impl Client {
                 WinHttpReadData(
                     request.0.as_ptr(),
                     self.read_buffer.as_mut_ptr().cast::<c_void>(),
-                    64_u32.strict_mul(1024),
+                    READ_BUF_BYTES,
                     &raw mut read,
                 )
             };
@@ -291,7 +288,11 @@ impl Client {
                     0x0000_0001 | 0x0000_0002,
                     "WinHttpSetOption DISABLE_FEATURE",
                 ),
-                (91, 256 * 1024, "WinHttpSetOption MAX_RESPONSE_HEADER_SIZE"),
+                (
+                    91,
+                    super::MAX_HEADER,
+                    "WinHttpSetOption MAX_RESPONSE_HEADER_SIZE",
+                ),
             ] {
                 Self::set_dword_option(&request, opt, val, ctx)?;
             }

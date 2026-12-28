@@ -2,6 +2,7 @@ use crate::diagnostic::{
     Result as DownloadResult, bail_fmt, ensure, ensure_fmt, err_src as download_error_with_source,
     fmt_err, or_abort, parse_unsigned_u32, push_vec, reserve, str_cap,
 };
+use crate::excel::CFB_SIG;
 use core::{fmt::NumBuffer, mem, range::Range, time::Duration};
 use std::{
     thread::sleep,
@@ -21,11 +22,12 @@ cfg_select! {
     }
 }
 const ERR_PREVIEW: usize = 512;
-const HTTP_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-const HTTP_MAX_HEADER_BYTES: usize = 256 * 1024;
+const MAX_BODY: u32 = 32 * 1024 * 1024;
+const HTTP_MAX_BODY_BYTES: usize = MAX_BODY as usize;
+const MAX_HEADER: u32 = 256 * 1024;
+const HTTP_MAX_HEADER_BYTES: usize = MAX_HEADER as usize;
 const MAX_COOKIE_PAIR: usize = 4096;
 const MAX_COOKIES: usize = 64;
-const OLE2_SIG: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const OPDOWN_PATH: &str = "/user/opdown/opDownload.do";
 const OPDOWN_URL: &str = "https://www.opinet.co.kr/user/opdown/opDownload.do";
 const OPINET_HOST: &str = "www.opinet.co.kr";
@@ -139,9 +141,8 @@ impl ResponseHeaders {
                 .ok_or("HTTP Content-Length 형식 오류")?;
             if parsed <= HTTP_MAX_BODY_BYTES {
                 parsed = parsed
-                    .checked_mul(10)
-                    .and_then(|sc| sc.checked_add(usize::from(byte.strict_sub(b'0'))))
-                    .ok_or("HTTP Content-Length 해석 실패")?;
+                    .strict_mul(10)
+                    .strict_add(usize::from(byte.strict_sub(b'0')));
             }
         }
         self.set_content_length(parsed)
@@ -165,24 +166,13 @@ impl ResponseHeaders {
     }
 }
 impl SourceDownload {
-    fn add_cookie_for_host(
-        &mut self,
-        host: HttpHost,
-        name: &str,
-        value: &str,
-    ) -> DownloadResult<()> {
-        match host {
-            HttpHost::Opinet => self.cookie_jars.0.add_cookie(name, value),
-            HttpHost::Netfunnel => self.cookie_jars.1.add_cookie(name, value),
-        }
-    }
     #[optimize(size)]
     fn fetch_netfunnel_ticket(&mut self, action_id: &str) -> DownloadResult<String> {
         let (mut cur_key, mut cur_ttl): (Option<String>, Option<u32>) = (None, None);
         for _ in 0_usize..20_usize {
             let res = self.request_netfunnel(action_id, cur_key.as_deref(), cur_ttl)?;
-            self.add_cookie_for_host(HttpHost::Netfunnel, "NetFunnel_ID", &res)?;
-            self.add_cookie_for_host(HttpHost::Opinet, "NetFunnel_ID", &res)?;
+            self.cookie_jars.1.add_cookie("NetFunnel_ID", &res)?;
+            self.cookie_jars.0.add_cookie("NetFunnel_ID", &res)?;
             let (_, tail) = res
                 .split_once(':')
                 .ok_or_else(|| fmt_err!("NetFunnel 코드 없음: {res}"))?;
@@ -227,7 +217,7 @@ impl SourceDownload {
                 Self::push_percent_encoded(&mut body, val.as_bytes());
             }
             self.send_request(
-                (HttpHost::Opinet, OPINET_HOST, path),
+                (HttpHost::Opinet, path),
                 Some(body.as_bytes()),
                 "text/html, */*; q=0.01",
                 Some("application/x-www-form-urlencoded; charset=UTF-8"),
@@ -257,7 +247,7 @@ impl SourceDownload {
     pub(crate) fn refresh_source(mut self) -> DownloadResult<Vec<u8>> {
         (|| -> DownloadResult<Vec<u8>> {
             let body = self.send_request(
-                (HttpHost::Opinet, OPINET_HOST, OPDOWN_PATH),
+                (HttpHost::Opinet, OPDOWN_PATH),
                 None,
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 None,
@@ -311,7 +301,7 @@ impl SourceDownload {
                 ],
                 false,
             )?;
-            if !response.starts_with(&OLE2_SIG) {
+            if !response.starts_with(&CFB_SIG) {
                 let preview =
                     String::from_utf8_lossy(response.get(..ERR_PREVIEW).unwrap_or(&response));
                 bail_fmt!("다운로드 응답이 OLE2.xls 파일이 아닙니다: {preview}");
@@ -353,7 +343,7 @@ impl SourceDownload {
                 ts.format_into(&mut NumBuffer::new()),
             ]);
             self.send_request(
-                (HttpHost::Netfunnel, "nfl.opinet.co.kr", &path),
+                (HttpHost::Netfunnel, &path),
                 None,
                 "application/javascript,*/*;q=0.8",
                 None,
@@ -375,7 +365,7 @@ impl SourceDownload {
     #[optimize(size)]
     fn send_request(
         &mut self,
-        (host, host_name, path): (HttpHost, &'static str, &str),
+        (host, path): (HttpHost, &str),
         request_body: Option<&[u8]>,
         accept: &'static str,
         content_type: Option<&'static str>,
@@ -383,9 +373,9 @@ impl SourceDownload {
         requested_with: bool,
     ) -> DownloadResult<Vec<u8>> {
         self.cookie_header_buffer.clear();
-        let jar = match host {
-            HttpHost::Opinet => &self.cookie_jars.0,
-            HttpHost::Netfunnel => &self.cookie_jars.1,
+        let (host_name, jar) = match host {
+            HttpHost::Opinet => (OPINET_HOST, &mut self.cookie_jars.0),
+            HttpHost::Netfunnel => ("nfl.opinet.co.kr", &mut self.cookie_jars.1),
         };
         let cookie = if jar.cookies.is_empty() {
             None
@@ -434,7 +424,7 @@ impl SourceDownload {
             let (name, ck_val) = split_head(val, ';')
                 .split_once('=')
                 .ok_or_else(|| fmt_err!("HTTP Set-Cookie 형식 오류: {val}"))?;
-            self.add_cookie_for_host(host, name.trim_ascii(), ck_val.trim_ascii())?;
+            jar.add_cookie(name.trim_ascii(), ck_val.trim_ascii())?;
         }
         if !(200..300).contains(&status) {
             let preview = String::from_utf8_lossy(body.get(..ERR_PREVIEW).unwrap_or(&body));

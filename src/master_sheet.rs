@@ -6,8 +6,8 @@ use crate::{
     excel::{
         self, FuelValues, SourceRecord,
         writer::{
-            SharedStringTable, Workbook as StdWorkbook, format_excel_ratio_into,
-            is_shared_formula_follower, parse_decimal_scaled,
+            MIN_SF_CELLS, SF_GAP_GROUP, SF_GROUP, SharedStringTable, Workbook as StdWorkbook,
+            format_excel_ratio_into, is_shared_formula_follower, parse_decimal_scaled,
         },
     },
     region::{
@@ -25,15 +25,15 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     process,
 };
-const HEADER_ROW: u32 = 14;
-const DATA_START: u32 = 15;
-const COL_SORT: u32 = 23;
+pub(super) const HEADER_ROW: u32 = 14;
+pub(super) const DATA_START: u32 = 15;
+pub(super) const COL_SORT: u32 = 23;
 const BRAND_KW: &str = "현대오일뱅크";
 const DIRECT_KW: &str = "직영";
 pub(super) const DECIMAL_SCALE: i64 = 1_000_000;
-const SCALE_I128: i128 = 1_000_000;
-const SCALE_SQ: i128 = 1_000_000_000_000;
-const SCALE_CUBE: i128 = 1_000_000_000_000_000_000;
+const SCALE_I128: i128 = DECIMAL_SCALE as i128;
+const SCALE_SQ: i128 = SCALE_I128 * SCALE_I128;
+const SCALE_CUBE: i128 = SCALE_SQ * SCALE_I128;
 pub(super) struct MasterSheetUpdater<'source> {
     pub source_index: &'source HashMap<String, SourceRecord>,
 }
@@ -164,9 +164,9 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
         bufs.cache.clear();
         let qty = ctx.quantities;
         let has_total = ctx.unit_price_denominator.is_some()
-            && append_fuel_total(&mut bufs.cache, qty.gasoline, prices.gasoline, "휘발유")?
-            && append_fuel_total(&mut bufs.cache, qty.premium, prices.premium, "고급유")?
-            && append_fuel_total(&mut bufs.cache, qty.diesel, prices.diesel, "경유")?;
+            && append_fuel_total(&mut bufs.cache, qty.gasoline, prices.gasoline, "휘발유")
+            && append_fuel_total(&mut bufs.cache, qty.premium, prices.premium, "고급유")
+            && append_fuel_total(&mut bufs.cache, qty.diesel, prices.diesel, "경유");
         self.apply_formula_cache(
             (row, 15),
             follow,
@@ -238,7 +238,6 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
             &mut bufs.formula,
         )?;
         for (col, tc, value) in [(21, "T", rk_tot), (22, "P", tot_p)] {
-            bufs.cache.clear();
             let cached = value.zip(ctx.unit_price_denominator).map(|(tot, den)| {
                 format_excel_ratio_into(&mut bufs.cache, tot, den);
                 bufs.cache.as_str()
@@ -319,9 +318,8 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
                         complete = false;
                         break;
                     };
-                    total = i128::from(qty)
-                        .checked_mul(i128::from(fp))
-                        .and_then(|val| total.checked_add(val))
+                    total = total
+                        .checked_add(i128::from(qty).strict_mul(i128::from(fp)))
                         .ok_or("유류비 합계 overflow")?;
                 }
             }
@@ -359,9 +357,9 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
             address,
             adjusted_prices,
             fuels: adjusted_prices.map(|price| {
-                price
-                    .and_then(|val| i128::from(val).checked_mul(i128::from(region_mul)))
-                    .unwrap_or(i128::MAX)
+                price.map_or(i128::MAX, |val| {
+                    i128::from(val).strict_mul(i128::from(region_mul))
+                })
             }),
             name,
             rank_total,
@@ -398,13 +396,8 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
             .checked_add(quantities.premium)
             .and_then(|sum| sum.checked_add(quantities.diesel))
             .ok_or("유류비 고정 입력값 합계 초과")?;
-        let unit_price_denominator = (total_qty != 0_i64)
-            .then(|| {
-                i128::from(total_qty)
-                    .checked_mul(SCALE_I128)
-                    .ok_or_else(|| err("단가 분모 overflow"))
-            })
-            .transpose()?;
+        let unit_price_denominator =
+            (total_qty != 0_i64).then(|| i128::from(total_qty).strict_mul(SCALE_I128));
         let ctx = RankSortContext {
             quantities,
             region_rates,
@@ -450,10 +443,6 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
         ensure(end_idx <= rows.len(), "정렬 대상 row 범위 초과")?;
         let trailing = rows.split_off(end_idx);
         let mut src_rows = rows.split_off(DATA_START.strict_sub(1) as usize);
-        reserve(
-            rows.try_reserve(src_rows.len().strict_add(trailing.len())),
-            "정렬 결과 행",
-        )?;
         for plan in &plans {
             rows.push(mem::take(or_abort(src_rows.get_mut(plan.source_index))));
         }
@@ -475,13 +464,21 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
                 let gap = seen_gap || prev_row.is_some_and(|pr: u32| row > pr.strict_add(1));
                 let run = or_abort(plans.get(idx..))
                     .iter()
-                    .take(if gap { 32 } else { 64 })
+                    .take(if gap { SF_GAP_GROUP } else { SF_GROUP } as usize)
                     .take_while(|cand| !cand.smart_discount_excluded)
                     .count();
                 let last = row.strict_add(
                     u32::try_from(run.strict_sub(1)).unwrap_or_else(|_| process::abort()),
                 );
-                (seen_gap, prev_row, grp_end) = (gap, Some(last), if run >= 6 { last } else { 0 });
+                (seen_gap, prev_row, grp_end) = (
+                    gap,
+                    Some(last),
+                    if run >= MIN_SF_CELLS as usize {
+                        last
+                    } else {
+                        0
+                    },
+                );
                 false
             };
             let rank_cache = plan.rank_value.map(|cur| {
@@ -755,21 +752,15 @@ impl<'source> MasterSheetUpdater<'source> {
         Ok(())
     }
 }
-fn append_fuel_total(
-    parts: &mut String,
-    qty: i64,
-    price: Option<i64>,
-    label: &str,
-) -> Result<bool> {
+fn append_fuel_total(parts: &mut String, qty: i64, price: Option<i64>, label: &str) -> bool {
     if qty <= 0 {
-        return Ok(true);
+        return true;
     }
-    let Some(total) = price.and_then(|val| i128::from(qty).checked_mul(i128::from(val))) else {
-        return Ok(false);
+    let Some(total) = price.map(|val| i128::from(qty).strict_mul(i128::from(val))) else {
+        return false;
     };
     let rounded = total
-        .checked_add(SCALE_SQ.div_euclid(2).strict_sub(i128::from(total < 0)))
-        .ok_or("연료비 반올림 overflow")?
+        .strict_add(SCALE_SQ.div_euclid(2).strict_sub(i128::from(total < 0)))
         .div_euclid(SCALE_SQ);
     if !parts.is_empty() {
         parts.push_str(" / ");
@@ -793,7 +784,7 @@ fn append_fuel_total(
         grp = grp.strict_sub(1);
     }
     parts.push('원');
-    Ok(true)
+    true
 }
 fn format_scaled_value_into(text: &mut String, value: i128, scale: i128) {
     text.clear();

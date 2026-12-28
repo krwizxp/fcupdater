@@ -313,8 +313,6 @@ impl ZipEntry<'_> {
     fn data(
         &self,
         bytes: &mut Vec<u8>,
-        bytes_offset: usize,
-        expected_len: usize,
         expected_local_offset: usize,
         retain_raw: bool,
     ) -> Result<(Vec<u8>, Option<RawZipEntry>, usize)> {
@@ -324,11 +322,9 @@ impl ZipEntry<'_> {
             "ZIP local record 순서 오류: {}",
             self.name
         );
-        let rel_off = local_offset
-            .checked_sub(bytes_offset)
-            .ok_or("ZIP local record 상대 offset 계산 실패")?;
+        let expected_len = self.uncompressed_size as usize;
         let (hdr, after_hdr) =
-            split_header_at::<LFH_LEN>(bytes, rel_off, BAD_LOCAL_MSG).map_err(|mut src| {
+            split_header_at::<LFH_LEN>(bytes, 0, BAD_LOCAL_MSG).map_err(|mut src| {
                 src.update_message(|msg| format!("{msg}: {}", self.name));
                 src
             })?;
@@ -381,10 +377,7 @@ impl ZipEntry<'_> {
         let (compressed, desc_tail) = after_extra
             .split_at_checked(comp_len)
             .ok_or_else(|| mismatch("ZIP entry 데이터 범위 초과"))?;
-        let data_start = rel_off
-            .strict_add(LFH_LEN)
-            .strict_add(name_len)
-            .strict_add(extra_len);
+        let data_start = LFH_LEN.strict_add(name_len).strict_add(extra_len);
         let data_end = data_start.strict_add(comp_len);
         let local_end = if self.flags & 0x0008 == 0 {
             data_end
@@ -439,7 +432,7 @@ impl ZipEntry<'_> {
         Ok((
             output,
             raw,
-            bytes_offset
+            local_offset
                 .checked_add(local_end)
                 .ok_or("ZIP local record 절대 끝 계산 실패")?,
         ))
@@ -622,7 +615,7 @@ impl ZipPkg<'_> {
                 "ZIP 전체 해제 크기 한도({MAX_UNCOMP} bytes) 초과: {}",
                 entry.name
             );
-            *slot = Some((entry, part_idx, exp_len));
+            *slot = Some((entry, part_idx));
         }
         ensure(cd.cursor == cd.end, CD_SIZE_MSG)?;
         for ((name, role, _), present) in XLSX_PARTS.into_iter().zip(seen) {
@@ -636,7 +629,7 @@ impl ZipPkg<'_> {
         let mut parts = vec_cap(entry_count, "ZIP package part 목록")?;
         let mut rec_bytes = Vec::new();
         let mut iter = entries.iter_mut().filter_map(Option::take).peekable();
-        while let Some((entry, part_idx, exp_len)) = iter.next() {
+        while let Some((entry, part_idx)) = iter.next() {
             let local_off = entry.local_header_offset as usize;
             let next_off = iter
                 .peek()
@@ -652,13 +645,7 @@ impl ZipPkg<'_> {
                 &mut rec_bytes,
             )?;
             archive_crc = crc32_update(archive_crc, &rec_bytes);
-            let (bytes, raw, local_end) = entry.data(
-                &mut rec_bytes,
-                local_off,
-                exp_len,
-                exp_local_off,
-                retain_raw,
-            )?;
+            let (bytes, raw, local_end) = entry.data(&mut rec_bytes, exp_local_off, retain_raw)?;
             exp_local_off = local_end;
             parts.push(PackagePart {
                 bytes,

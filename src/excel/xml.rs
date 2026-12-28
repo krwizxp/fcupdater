@@ -245,13 +245,7 @@ impl<'xml> XmlScanner<'xml> {
             if bytes.get(name_start).is_some_and(|&ch| is_xml_ws(ch)) {
                 return None;
             }
-            let mut name_end = name_start;
-            while bytes
-                .get(name_end)
-                .is_some_and(|&ch| !is_xml_ws(ch) && !matches!(ch, b'/' | b'>'))
-            {
-                name_end = name_end.strict_add(1);
-            }
+            let name_end = tag_name_end(bytes, name_start);
             let name = self.xml.get(name_start..name_end)?;
             if name.is_empty()
                 || (!is_start
@@ -298,17 +292,14 @@ impl<'tag> XmlAttrScanner<'tag> {
     }
     pub(super) fn new(tag: &'tag str) -> Result<Self> {
         let bytes = tag.as_bytes();
-        let mut cur = tag
+        let start = tag
             .find('<')
             .ok_or("XML 태그 시작 문자 없음")?
             .strict_add(1);
-        while bytes
-            .get(cur)
-            .is_some_and(|&ch| !is_xml_ws(ch) && !matches!(ch, b'/' | b'>'))
-        {
-            cur = cur.strict_add(1);
-        }
-        Ok(Self { cursor: cur, tag })
+        Ok(Self {
+            cursor: tag_name_end(bytes, start),
+            tag,
+        })
     }
     #[inline]
     pub(super) fn next(&mut self) -> Result<Option<(&'tag str, Cow<'tag, str>)>> {
@@ -370,6 +361,33 @@ impl<'tag> XmlAttrScanner<'tag> {
         Ok(())
     }
 }
+pub(super) fn invalid_xml_code(bytes: &[u8], idx: usize, byte: u8) -> Option<u32> {
+    match byte {
+        0x00..=0x1F if !matches!(byte, 9 | 10 | 13) => Some(u32::from(byte)),
+        0xEF => match *bytes.get(idx.strict_add(1)..idx.strict_add(3))? {
+            [0xBF, 0xBE] => Some(0xFFFE),
+            [0xBF, 0xBF] => Some(0xFFFF),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+pub(super) fn parse_bool_attr(value: &str) -> Option<bool> {
+    match value {
+        "0" | "false" => Some(false),
+        "1" | "true" => Some(true),
+        _ => None,
+    }
+}
+fn tag_name_end(bytes: &[u8], mut cur: usize) -> usize {
+    while bytes
+        .get(cur)
+        .is_some_and(|&ch| !is_xml_ws(ch) && !matches!(ch, b'/' | b'>'))
+    {
+        cur = cur.strict_add(1);
+    }
+    cur
+}
 #[inline]
 pub(super) fn decode_xml_entities(text: &str) -> Result<Cow<'_, str>> {
     if text
@@ -384,10 +402,6 @@ pub(super) fn decode_xml_entities(text: &str) -> Result<Cow<'_, str>> {
         let (mut amp, bytes) = (None, tail.as_bytes());
         for (rel, &byte) in bytes.iter().enumerate() {
             match byte {
-                0x00..=0x1F => ensure_fmt!(
-                    matches!(byte, b'\t' | b'\n' | b'\r'),
-                    "XML 1.0 미허용 문자: U+{byte:04X}"
-                ),
                 b'&' => {
                     amp = Some(rel);
                     break;
@@ -396,15 +410,8 @@ pub(super) fn decode_xml_entities(text: &str) -> Result<Cow<'_, str>> {
                 b']' if bytes.get(rel.strict_add(1)..rel.strict_add(3)) == Some(b"]>") => {
                     bail!("XML text에 ']]>' 시퀀스 포함")
                 }
-                0xEF => {
-                    if let Some(&[0xBF, third @ (0xBE | 0xBF)]) =
-                        bytes.get(rel.strict_add(1)..rel.strict_add(3))
-                    {
-                        let code = if third == 0xBE {
-                            0xFFFE_u32
-                        } else {
-                            0xFFFF_u32
-                        };
+                0x00..=0x1F | 0xEF => {
+                    if let Some(code) = invalid_xml_code(bytes, rel, byte) {
                         bail_fmt!("XML 1.0 미허용 문자: U+{code:04X}");
                     }
                 }

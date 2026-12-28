@@ -4,7 +4,7 @@ use super::{
     SaveVerification, XLSX_PARTS, canonical_excel_fragment,
     xml::{
         MAX_XML_NESTING_DEPTH, XmlAttrScanner, XmlScanner, XmlTag, decode_xml_entities,
-        xml_misc_only,
+        parse_bool_attr, xml_misc_only,
     },
     zip_archive::{
         Inflater, ZIP_FINGERPRINT_BUFFER_BYTES, ZipOut, ZipPkg, archive_file_len, crc32_update,
@@ -305,10 +305,10 @@ impl StyleCatalog<'_> {
                                 .is_some_and(|(lhs, rhs)| lhs == rhs)
                         }
                         "applyAlignment" | "applyBorder" | "applyFill" | "applyFont"
-                        | "applyNumberFormat" | "applyProtection" | "hidden"
-                        | "justifyLastLine" | "locked" | "pivotButton" | "quotePrefix"
-                        | "shrinkToFit" | "wrapText" => parse_bool_attr(s_val)
-                            .is_some_and(|flag| Some(flag) == parse_bool_attr(&c_val)),
+                        | "applyNumberFormat" | "applyProtection" | "wrapText" => {
+                            parse_bool_attr(s_val)
+                                .is_some_and(|flag| Some(flag) == parse_bool_attr(&c_val))
+                        }
                         _ => s_val == c_val.as_ref(),
                     };
                     if !ok {
@@ -1002,10 +1002,10 @@ impl XlsxContainer {
         }
         Err(source)
     }
-    pub(super) fn shared_strings_text(&self) -> Result<&str> {
+    pub(super) fn shared_strings_text(&self) -> Result<(&str, XmlTag<'_>)> {
         let xml = self.text("xl/sharedStrings.xml")?;
-        validate_spreadsheet_xml_document(xml, "sst", "sharedStrings.xml", false, None)?;
-        Ok(xml)
+        let root = validate_spreadsheet_xml_document(xml, "sst", "sharedStrings.xml", false, None)?;
+        Ok((xml, root))
     }
     fn text(&self, name: &str) -> Result<&str> {
         let bytes = or_abort(self.parts.get(part_index(name)).and_then(Option::as_deref));
@@ -1188,13 +1188,6 @@ impl XlsxContainer {
             (None | Some(_), Some(_)) => bail!("대응하는 drawing part 없는 참조"),
             (None, None) => Ok(Cow::Borrowed(xml)),
         }
-    }
-}
-fn parse_bool_attr(value: &str) -> Option<bool> {
-    match value {
-        "0" | "false" => Some(false),
-        "1" | "true" => Some(true),
-        _ => None,
     }
 }
 fn part_index(name: &str) -> usize {

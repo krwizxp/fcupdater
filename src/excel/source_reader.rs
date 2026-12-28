@@ -1,11 +1,10 @@
-use super::{copy_text, read_le_chunk, writer::parse_decimal_scaled};
+use super::{CFB_SIG, copy_text, read_le_chunk, writer::parse_decimal_scaled};
 use crate::diagnostic::{
     Result, bail, bail_fmt, ensure, ensure_fmt, err, err_src, fmt_err, push_vec, reserve, str_cap,
     vec_cap,
 };
 use alloc::borrow::Cow;
-use core::{iter, range::Range};
-const CFB_SIG: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+use core::iter;
 const FREE_SECT: u32 = 0xFFFF_FFFF;
 const END_CHAIN: u32 = 0xFFFF_FFFE;
 const DIFAT_SECT: u32 = 0xFFFF_FFFC;
@@ -287,12 +286,7 @@ impl SourceReader {
         let workbook = self.read_xls_workbook()?;
         let biff = BiffWorkbookReader(workbook.as_ref());
         let (sheet_offset, shared_strings) = biff.parse_globals()?;
-        biff.visit_worksheet(
-            sheet_offset,
-            shared_strings.declared_total,
-            &shared_strings,
-            &mut visitor,
-        )
+        biff.visit_worksheet(sheet_offset, &shared_strings, &mut visitor)
     }
 }
 impl From<Vec<u8>> for SourceReader {
@@ -340,8 +334,7 @@ impl SstChunkReader<'_, '_> {
         char_count: usize,
         mut high_byte: bool,
         out: &mut String,
-    ) -> Result<Range<usize>> {
-        let start = out.len();
+    ) -> Result<()> {
         let (mut rem, mut pending_surr) = (char_count, None);
         while rem > 0 {
             let prev = self.chunk_index;
@@ -412,10 +405,7 @@ impl SstChunkReader<'_, '_> {
             rem = rem.strict_sub(chars_here);
         }
         ensure(pending_surr.is_none(), "SST UTF-16 서로게이트 쌍 오류")?;
-        Ok(Range {
-            start,
-            end: out.len(),
-        })
+        Ok(())
     }
     fn skip_bytes(&mut self, mut rem: usize) -> Result<()> {
         while rem > 0 {
@@ -572,15 +562,16 @@ impl<'workbook> BiffWorkbookReader<'workbook> {
                 reader.chunk_index == hdr_chunk,
                 "SST header record 경계 초과",
             )?;
-            let val = reader.read_xl_unicode_chars(char_count, flags & 0x01 != 0, &mut text)?;
+            reader.read_xl_unicode_chars(char_count, flags & 0x01 != 0, &mut text)?;
             if rich != 0 {
                 reader.skip_bytes(rich.strict_mul(4))?;
             }
             if ext != 0 {
                 reader.skip_bytes(ext)?;
             }
-            offsets
-                .push(u32::try_from(val.end).map_err(|src| err_src("SST 오프셋 범위 초과", src))?);
+            offsets.push(
+                u32::try_from(text.len()).map_err(|src| err_src("SST 오프셋 범위 초과", src))?,
+            );
         }
         Ok((
             BiffSharedStrings {
@@ -594,7 +585,6 @@ impl<'workbook> BiffWorkbookReader<'workbook> {
     fn visit_worksheet<'strings>(
         &self,
         sheet_offset: usize,
-        declared_total: usize,
         shared_strings: &'strings BiffSharedStrings,
         visitor: &mut impl FnMut(SourceRecordRef<'strings>) -> Result<()>,
     ) -> Result<()> {
@@ -714,6 +704,7 @@ impl<'workbook> BiffWorkbookReader<'workbook> {
         if let Some((row_num, _)) = prev_cell {
             flush_row(row_num, &cur_row)?;
         }
+        let declared_total = shared_strings.declared_total;
         ensure_fmt!(
             sst_count == declared_total,
             "SST total 불일치: declared={declared_total}, actual={sst_count}"

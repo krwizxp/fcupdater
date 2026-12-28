@@ -45,6 +45,7 @@ macro_rules! xp {
 }
 pub(super) const SPREADSHEETML_NAMESPACE: &str =
     "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+pub(super) const CFB_SIG: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 pub(super) const CHANGE_LOG_SHEET_NAME: &str = "변경내역";
 pub(super) const CHANGE_LOG_SHEET_PATH: &str = "xl/worksheets/sheet2.xml";
 pub(super) const MASTER_SHEET_NAME: &str = "유류비";
@@ -57,8 +58,8 @@ const XLSX_PARTS: [(&str, PartRole, Option<&str>); 16] = [
     xp!("_rels/.rels", Required),
     xp!("xl/workbook.xml", Required, s "sheet.main"),
     xp!("xl/_rels/workbook.xml.rels", Required),
-    xp!("xl/worksheets/sheet1.xml", Required, s "worksheet"),
-    xp!("xl/worksheets/sheet2.xml", Required, s "worksheet"),
+    xp!(MASTER_SHEET_PATH, Required, s "worksheet"),
+    xp!(CHANGE_LOG_SHEET_PATH, Required, s "worksheet"),
     xp!("xl/theme/theme1.xml", Required, o "theme"),
     xp!("xl/styles.xml", Required, s "styles"),
     xp!("xl/sharedStrings.xml", Required, s "sharedStrings"),
@@ -82,7 +83,7 @@ pub(super) enum SaveVerification {
     Skip,
     Verify,
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 struct ArchiveFingerprint {
     crc32: u32,
     len: usize,

@@ -86,14 +86,16 @@ pub(super) fn increment_target_region_count(
     let count = region.value_mut(counts);
     *count = count.strict_add(1);
 }
+const fn ignored_address_char(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.')
+}
 pub(super) fn normalize_address_key_into(addr: &str, out: &mut String) -> Result<()> {
     let trimmed = addr.trim();
     out.clear();
     reserve(out.try_reserve(trimmed.len()), "주소 key 정규화")?;
     let mut run_start = 0_usize;
     for (idx, ch) in trimmed.char_indices() {
-        let skip =
-            ch.is_whitespace() || matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.');
+        let skip = ignored_address_char(ch);
         let check = matches!(ch, '도' | '시');
         if !skip && !check {
             continue;
@@ -149,10 +151,7 @@ pub(super) fn target_region(
         };
         if addr_reg.is_none()
             && !region
-                .trim_start_matches(|ch: char| {
-                    ch.is_whitespace()
-                        || matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.')
-                })
+                .trim_start_matches(ignored_address_char)
                 .starts_with(['대', '세', '충'])
         {
             return Ok(None);

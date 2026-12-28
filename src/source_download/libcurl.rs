@@ -171,7 +171,7 @@ impl Client {
                     let opt_val: c_long = val;
                     curl_setopt!(handle, opt, opt_val)?;
                 }
-                let max_body: CurlOffT = 32_i64.strict_mul(1024).strict_mul(1024);
+                let max_body: CurlOffT = CurlOffT::from(super::MAX_BODY);
                 curl_setopt!(handle, 30_117, max_body)?;
                 if let Some(body_bytes) = req_body {
                     curl_setopt!(handle, 47, 1_i64)?;

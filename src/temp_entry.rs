@@ -40,7 +40,7 @@ cfg_select! {
     }
     _ => {}
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub(crate) struct FileIdentity {
     index: u64,
     volume: u64,

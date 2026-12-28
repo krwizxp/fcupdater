@@ -3,14 +3,20 @@ use super::{
     MASTER_SHEET_NAME, MASTER_SHEET_PATH, SPREADSHEETML_NAMESPACE, SaveVerification,
     canonical_excel_fragment, copy_text,
     xlsx_container::{XlsxContainer, validate_spreadsheet_xml_document},
-    xml::{XmlAttrScanner, XmlScanner, decode_xml_entities, extract_first_tag_text},
+    xml::{
+        XmlAttrScanner, XmlScanner, decode_xml_entities, extract_first_tag_text, invalid_xml_code,
+        parse_bool_attr,
+    },
 };
 use crate::{
+    change_log::{LAST_COL as CL_LAST_COL, START_ROW},
     diagnostic::{
         AppError, Result, append_fmt, bail_fmt, ensure, ensure_fmt, fmt_err, or_abort,
         parse_unsigned_u32, push_vec, reserve, str_cap, vec_cap,
     },
-    master_sheet::{DECIMAL_SCALE, MasterSheetUpdater},
+    master_sheet::{
+        COL_SORT as MS_LAST_COL, DATA_START, DECIMAL_SCALE, HEADER_ROW, MasterSheetUpdater,
+    },
 };
 use alloc::{borrow::Cow, rc::Rc};
 use core::{
@@ -31,11 +37,9 @@ const MAX_A1_ROW: u32 = 0x0010_0000;
 const SINGLE_COLS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const MAX_SST: usize = 0x0010_0000;
 const MAX_CELLS: usize = 0x0010_0000;
-const MAX_SF_FOLLOW: u32 = 63;
-const MAX_SF_GAP: u32 = 31;
-const MIN_SF_CELLS: u32 = 6;
-const CL_LAST_COL: u32 = 13;
-const MS_LAST_COL: u32 = 23;
+pub(crate) const SF_GROUP: u32 = 64;
+pub(crate) const SF_GAP_GROUP: u32 = 32;
+pub(crate) const MIN_SF_CELLS: u32 = 6;
 const SST_GROW: usize = 16;
 const MS_PREFIX: &str = include_str!("excel_sheet1_prefix.xml");
 const MS_SUFFIX: &str = include_str!("excel_sheet1_suffix.xml");
@@ -54,13 +58,13 @@ const WB_OPEN_XML: &str = concat!(
 const MS_HEADERS: &str = "지역화폐적용순위|지역|상호|상표|셀프|주소|휘발유단가(원/L)|고급유단가(원/L)|울트라카젠 여부|경유단가(원/L)|스마트주유 할인(원/L)|조정휘발유단가(원/L)|조정고급유단가(원/L)|조정경유단가(원/L)|유종별 총가격(원)|총가격(원)|지역화폐 적용여부|지역화폐적립율|지역화폐적립액(원)|지역화폐적용금액(원)|지역화폐 적용단가(원/L)|지역화폐 미적용 단가(원/L)|정렬키";
 const CL_HEADERS: &str = "지역|상호|주소|변경내용|휘발유(이전)|휘발유(신규)|휘발유 Δ|고급유(이전)|고급유(신규)|고급유 Δ|경유(이전)|경유(신규)|경유 Δ";
 const CL_LAYOUT: FormulaLayout = FormulaLayout {
-    data_start_row: 4,
+    data_start_row: START_ROW,
     fixed_formulas: &[],
     optional_zero_col: None,
     required_cols: &[7, 10, CL_LAST_COL],
 };
 const MS_LAYOUT: FormulaLayout = FormulaLayout {
-    data_start_row: 15,
+    data_start_row: DATA_START,
     fixed_formulas: &[
         (2, 10, "B4+B5+B6"),
         (2, 11, r#"IF(B4+B5=0,"",(B4*B7+B5*B8)/(B4+B5))"#),
@@ -103,7 +107,6 @@ struct SharedFormulaHead {
     last_row: u32,
     seen: u32,
 }
-#[derive(Clone, Copy)]
 struct FormulaLayout {
     data_start_row: u32,
     fixed_formulas: &'static [(u32, u32, &'static str)],
@@ -115,7 +118,7 @@ enum Sheet {
     ChangeLog,
     Master,
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 enum CellType {
     Gen,
     Sst(usize),
@@ -129,8 +132,11 @@ struct WorksheetParser<'styles> {
     sparse_formula_heads: HashMap<u32, SharedFormulaHead>,
 }
 impl SharedStringTable {
-    fn get(&self, index: usize) -> Option<&str> {
-        self.entries.get(index).map(|entry| entry.text.as_ref())
+    fn get(&self, index: usize) -> Result<&str> {
+        self.entries
+            .get(index)
+            .map(|entry| entry.text.as_ref())
+            .ok_or_else(|| fmt_err!("SST index 범위 오류: {index}"))
     }
     fn intern(&mut self, value: &str) -> Result<usize> {
         if self.index.is_empty() && !self.entries.is_empty() {
@@ -225,17 +231,12 @@ impl Workbook {
         container.ensure_supported_workbook()?;
         let drawing_rid = container.validate_master_drawing()?;
         let styles = container.package_prepare_excel_output()?;
-        let sst_xml = container.shared_strings_text()?;
+        let (sst_xml, sst) = container.shared_strings_text()?;
         let mut sc = XmlScanner::new(sst_xml);
-        let sst = sc
-            .next_start_named("sst")
-            .ok_or("sharedStrings XML에 <sst> 없음")?;
+        sc.skip_to(sst.end.strict_add(1));
         let mut entries = vec_cap(4096, "SST entry")?;
-        let sst_close = (!sst.self_closing).then_some(sst.name);
         let mut attrs: Vec<(&str, Cow<'_, str>)> = Vec::new();
-        while let Some(close_name) = sst_close
-            && let Some(si) = sc.next_direct_element_named_until("si", close_name, 1, "sst")?
-        {
+        while let Some(si) = sc.next_direct_element_named_until("si", sst.name, 1, "sst")? {
             ensure_fmt!(entries.len() < MAX_SST, "SST 개수 한도 초과");
             if entries.len() == entries.capacity() {
                 reserve(entries.try_reserve(SST_GROW), "SST entry")?;
@@ -543,20 +544,8 @@ impl WorksheetParser<'_> {
             let fast = (|| {
                 let rest = sc.rest();
                 let (ref_tx, after_ref) = scan_quoted_ascii(rest.strip_prefix("<c r=\"")?)?;
-                let (style_tx, after_style) = match after_ref.strip_prefix(" s=\"") {
-                    Some(after_s) => {
-                        let (val, tail) = scan_quoted_ascii(after_s)?;
-                        (Some(val), tail)
-                    }
-                    None => (None, after_ref),
-                };
-                let (type_tx, after_type) = match after_style.strip_prefix(" t=\"") {
-                    Some(after_t) => {
-                        let (val, tail) = scan_quoted_ascii(after_t)?;
-                        (Some(val), tail)
-                    }
-                    None => (None, after_style),
-                };
+                let (style_tx, after_style) = optional_attr(after_ref, " s=\"")?;
+                let (type_tx, after_type) = optional_attr(after_style, " t=\"")?;
                 if let Some(after_sc) = after_type.strip_prefix("/>") {
                     let advance = rest.len().strict_sub(after_sc.len());
                     return Some((ref_tx, style_tx, type_tx, "", true, advance));
@@ -696,17 +685,7 @@ impl WorksheetParser<'_> {
         if !cell.inner_xml.is_empty() && simple_v(&cell.inner_xml).is_none() {
             if let Some(si_tx) = simple_shared_follower(&cell.inner_xml) {
                 let si = parse_u32(si_tx, "shared formula si")?;
-                let index = si as usize;
-                let hd = self
-                    .dense_formula_heads
-                    .get_mut(index)
-                    .or_else(|| self.sparse_formula_heads.get_mut(&si))
-                    .ok_or_else(|| fmt_err!("anchor 없음: si={si}"))?;
-                ensure_fmt!(
-                    col == hd.anchor_col && (hd.anchor_row..=hd.last_row).contains(&row_num),
-                    "follower 범위 초과: si={si}"
-                );
-                hd.seen = hd.seen.strict_add(1);
+                self.track_follower(si, col, row_num)?;
                 row.cells.push(cell);
                 self.cell_count = self.cell_count.strict_add(1);
                 return Ok(());
@@ -777,21 +756,11 @@ impl WorksheetParser<'_> {
                             Ok((unlocked(lhs)?, unlocked(rhs)?))
                         })
                         .transpose()?;
-                    let index = si as usize;
                     if decoded.is_empty() {
                         ensure(range.is_none(), "shared formula follower에 ref 범위 있음")?;
-                        let hd = self
-                            .dense_formula_heads
-                            .get_mut(index)
-                            .or_else(|| self.sparse_formula_heads.get_mut(&si))
-                            .ok_or_else(|| fmt_err!("anchor 없음: si={si}"))?;
-                        ensure_fmt!(
-                            col == hd.anchor_col
-                                && (hd.anchor_row..=hd.last_row).contains(&row_num),
-                            "follower 범위 초과: si={si}"
-                        );
-                        hd.seen = hd.seen.strict_add(1);
+                        self.track_follower(si, col, row_num)?;
                     } else {
+                        let index = si as usize;
                         let (start, end) = range.ok_or("shared formula anchor ref 없음")?;
                         ensure_fmt!(
                             start == (col, row_num) && start.0 == end.0 && start.1 <= end.1,
@@ -922,6 +891,20 @@ impl WorksheetParser<'_> {
         }
         Ok(rows)
     }
+    fn track_follower(&mut self, si: u32, col: u32, row_num: u32) -> Result<()> {
+        let index = si as usize;
+        let hd = self
+            .dense_formula_heads
+            .get_mut(index)
+            .or_else(|| self.sparse_formula_heads.get_mut(&si))
+            .ok_or_else(|| fmt_err!("anchor 없음: si={si}"))?;
+        ensure_fmt!(
+            col == hd.anchor_col && (hd.anchor_row..=hd.last_row).contains(&row_num),
+            "follower 범위 초과: si={si}"
+        );
+        hd.seen = hd.seen.strict_add(1);
+        Ok(())
+    }
 }
 impl Worksheet {
     fn canonical_share_formulas(&mut self, sheet: Sheet) -> Result<()> {
@@ -956,7 +939,7 @@ impl Worksheet {
                 }
                 let gap = prev.is_some_and(|(last, was_gap)| was_gap || row > last.strict_add(1));
                 let max_last = row
-                    .strict_add(if gap { MAX_SF_GAP } else { MAX_SF_FOLLOW })
+                    .strict_add((if gap { SF_GAP_GROUP } else { SF_GROUP }).strict_sub(1))
                     .min(MAX_A1_ROW);
                 let mut last_row = row;
                 while last_row < max_last
@@ -970,8 +953,7 @@ impl Worksheet {
                 if last_row.strict_sub(row).strict_add(1) < MIN_SF_CELLS {
                     continue;
                 }
-                let mut col_buf = [0_u8; 3];
-                let col_name = col_name_into(col, &mut col_buf)?;
+                let col_name = column_name(col)?;
                 reference.clear();
                 append_fmt(
                     &mut reference,
@@ -1116,12 +1098,13 @@ impl Worksheet {
             }
         }
     }
-    pub(crate) fn has_any_row_format(&self, row: u32, max_col: u32) -> bool {
+    pub(crate) fn has_change_template(&self, row: u32, start_col: u32, end_col: u32) -> bool {
         row_index(row)
             .and_then(|idx| self.rows.get(idx))
             .is_some_and(|ro| {
-                !ro.attrs_xml.is_empty()
-                    || (max_col > 0 && ro.cells.first().is_some_and(|cell| cell.col <= max_col))
+                (start_col..=end_col).all(|col| ro.cell(col).is_some())
+                    && (ro.cells.iter().any(|cell| cell.style.is_some())
+                        || ro.attrs_xml.contains(" s=\""))
             })
     }
     pub(crate) fn has_formula_at(&self, col: u32, row: u32) -> Result<bool> {
@@ -1323,7 +1306,7 @@ impl Worksheet {
         reserve(inner.try_reserve_exact(cap), "formula/cache XML")?;
         let append_tag =
             |output: &mut String, tag: &str, text: Option<&str>, esc_len: Option<usize>| {
-                if let Some(raw) = text.filter(|raw| !raw.is_empty()) {
+                if let Some(raw) = text {
                     output.extend(["<", tag, ">"]);
                     if esc_len == Some(raw.len()) {
                         output.push_str(raw);
@@ -1331,8 +1314,6 @@ impl Worksheet {
                         push_xml_esc(output, raw, false);
                     }
                     output.extend(["</", tag, ">"]);
-                } else if text.is_some() {
-                    output.extend(["<", tag, "></", tag, ">"]);
                 } else {
                     output.extend(["<", tag, "/>"]);
                 }
@@ -1415,7 +1396,7 @@ impl Worksheet {
         match sheet {
             Sheet::Master => {
                 r_buf.clear();
-                r_buf.extend(["A14:W", last_data_row.max(14).format_into(&mut n_buf)]);
+                r_buf.extend(["A14:W", last_data_row.format_into(&mut n_buf)]);
                 replace_canon(&mut suffix, "A14:W882", &r_buf, "autoFilter")?;
                 let last_tx = row_u32(self.rows.len()).format_into(&mut n_buf);
                 for (old, pre, ctx) in [
@@ -1449,12 +1430,11 @@ impl Worksheet {
             )
         });
         reserve_str(&mut out, extra, "worksheet XML")?;
-        let (mut sst_refs, mut row_buf, mut st_buf, mut idx_buf, mut col_buf) = (
+        let (mut sst_refs, mut row_buf, mut st_buf, mut idx_buf) = (
             0_usize,
             NumBuffer::new(),
             NumBuffer::new(),
             NumBuffer::new(),
-            [0_u8; 3],
         );
         for (row_num, row) in (1_u32..=MAX_A1_ROW).zip(&self.rows) {
             let row_tx = row_num.format_into(&mut row_buf);
@@ -1473,12 +1453,7 @@ impl Worksheet {
             }
             out.push('>');
             for cell in &row.cells {
-                out.extend([
-                    "<c r=\"",
-                    col_name_into(cell.col, &mut col_buf)?,
-                    row_tx,
-                    "\"",
-                ]);
+                out.extend(["<c r=\"", column_name(cell.col)?, row_tx, "\""]);
                 if let Some(style) = cell.style {
                     out.extend([" s=\"", style.format_into(&mut st_buf), "\""]);
                 }
@@ -1521,10 +1496,7 @@ impl Worksheet {
         sst: &'text SharedStringTable,
     ) -> Result<Cow<'text, str>> {
         if let CellType::Sst(idx) = cell.value_type {
-            return sst
-                .get(idx)
-                .map(Cow::Borrowed)
-                .ok_or_else(|| fmt_err!("SST index 범위 오류: {idx}"));
+            return sst.get(idx).map(Cow::Borrowed);
         }
         let raw_v = match simple_v(&cell.inner_xml) {
             Some(body) => body,
@@ -1542,9 +1514,7 @@ impl Worksheet {
             return Ok("");
         };
         if let CellType::Sst(idx) = cell.value_type {
-            return sst
-                .get(idx)
-                .ok_or_else(|| fmt_err!("SST index 범위 오류: {idx}"));
+            return sst.get(idx);
         }
         ensure_fmt!(
             cell.inner_xml.is_empty(),
@@ -1554,8 +1524,13 @@ impl Worksheet {
     }
     fn validate_fixed_header(&self, sheet: Sheet, sst: &SharedStringTable) -> Result<()> {
         let (name, h_row, headers, last_col) = match sheet {
-            Sheet::Master => (MASTER_SHEET_NAME, 14, MS_HEADERS, MS_LAST_COL),
-            Sheet::ChangeLog => (CHANGE_LOG_SHEET_NAME, 3, CL_HEADERS, CL_LAST_COL),
+            Sheet::Master => (MASTER_SHEET_NAME, HEADER_ROW, MS_HEADERS, MS_LAST_COL),
+            Sheet::ChangeLog => (
+                CHANGE_LOG_SHEET_NAME,
+                START_ROW.strict_sub(1),
+                CL_HEADERS,
+                CL_LAST_COL,
+            ),
         };
         let actual_last = self
             .rows
@@ -1636,22 +1611,11 @@ fn canon_style(
     })
 }
 #[inline]
-fn col_name_into(mut col: u32, buf: &mut [u8; 3]) -> Result<&str> {
-    (1..=0x4000_u32)
-        .contains(&col)
-        .ok_or_else(|| fmt_err!("Excel column 범위 초과: {col}"))?;
-    let s_idx = col.strict_sub(1) as usize;
-    if let Some(single) = SINGLE_COLS.get(s_idx..s_idx.strict_add(1)) {
-        return Ok(single);
-    }
-    let mut idx = buf.len();
-    while col > 0 {
-        let base = col.strict_sub(1);
-        idx = idx.strict_sub(1);
-        *or_abort(buf.get_mut(idx)) = b'A'.strict_add(base.rem_euclid(26).to_le_bytes()[0]);
-        col = base.div_euclid(26);
-    }
-    Ok(or_abort(str::from_utf8(or_abort(buf.get(idx..))).ok()))
+fn column_name(col: u32) -> Result<&'static str> {
+    let end = col as usize;
+    SINGLE_COLS
+        .get(end.wrapping_sub(1)..end)
+        .ok_or_else(|| fmt_err!("Excel column 범위 초과: {col}"))
 }
 pub(crate) fn format_excel_ratio_into(out: &mut String, numerator: i128, denominator: i128) {
     const POW5_16: u64 = 152_587_890_625;
@@ -1659,13 +1623,15 @@ pub(crate) fn format_excel_ratio_into(out: &mut String, numerator: i128, denomin
     let neg = numerator != 0 && numerator.is_negative() != denominator.is_negative();
     let (den_abs, num_abs) = (denominator.unsigned_abs(), numerator.unsigned_abs());
     let (whole, mut rem) = (num_abs.div_euclid(den_abs), num_abs.rem_euclid(den_abs));
-    if rem == 0 {
-        out.clear();
+    let write_whole = |target: &mut String| {
+        target.clear();
         if neg {
-            out.push('-');
+            target.push('-');
         }
-        push_dec!(out, whole);
-        return;
+        push_dec!(target, whole);
+    };
+    if rem == 0 {
+        return write_whole(out);
     }
     let fast = u64::try_from(num_abs)
         .ok()
@@ -1682,12 +1648,10 @@ pub(crate) fn format_excel_ratio_into(out: &mut String, numerator: i128, denomin
         .map(|(num, den)| {
             f64::from_bits((f64::from(num) / f64::from(den)).to_bits() ^ (u64::from(neg) << 63_u32))
         });
-    let value = fast.unwrap_or_else(|| {
-        out.clear();
-        if neg {
-            out.push('-');
-        }
-        push_dec!(out, whole);
+    let value = if let Some(value) = fast {
+        value
+    } else {
+        write_whole(out);
         out.push('.');
         for _ in 0_u32..32_u32 {
             rem = rem.strict_mul(10);
@@ -1695,18 +1659,11 @@ pub(crate) fn format_excel_ratio_into(out: &mut String, numerator: i128, denomin
             out.push(char::from(b'0'.strict_add(digit)));
             rem = rem.rem_euclid(den_abs);
             if rem == 0 {
-                break;
+                return;
             }
         }
-        if rem == 0 {
-            0.0_f64
-        } else {
-            out.parse::<f64>().unwrap_or_else(|_| process::abort())
-        }
-    });
-    if rem == 0 {
-        return;
-    }
+        out.parse::<f64>().unwrap_or_else(|_| process::abort())
+    };
     out.clear();
     append_fmt(out, format_args!("{value:.16e}"));
     let exp_pos = or_abort(out.rfind('e'));
@@ -1756,9 +1713,16 @@ fn has_formula_xml(inner: &str) -> Result<bool> {
     Ok(extract_first_tag_text(inner, "f")?.is_some())
 }
 pub(crate) const fn is_shared_formula_follower(offset: usize, total: usize) -> bool {
-    let group = (MAX_SF_FOLLOW as usize).strict_add(1);
+    let group = SF_GROUP as usize;
     let off = offset.rem_euclid(group);
     off != 0 && total.strict_sub(offset.strict_sub(off)) >= MIN_SF_CELLS as usize
+}
+fn optional_attr<'xml>(text: &'xml str, prefix: &str) -> Option<(Option<&'xml str>, &'xml str)> {
+    let Some(rest) = text.strip_prefix(prefix) else {
+        return Some((None, text));
+    };
+    let (value, tail) = scan_quoted_ascii(rest)?;
+    Some((Some(value), tail))
 }
 pub(crate) fn parse_decimal_scaled(
     text: &str,
@@ -1820,7 +1784,7 @@ pub(crate) fn parse_decimal_scaled(
             whole.checked_mul(10_i64.checked_pow(u32::try_from(dec_pos.strict_sub(pos)).ok()?)?)?;
     }
     let mag = whole.checked_add(i64::from(round_up))?;
-    if neg { mag.checked_neg() } else { Some(mag) }
+    Some(if neg { mag.strict_neg() } else { mag })
 }
 fn parse_ref(reference: &str) -> Option<(u32, u32, bool)> {
     let bytes = reference.as_bytes();
@@ -1833,10 +1797,8 @@ fn parse_ref(reference: &str) -> Option<(u32, u32, bool)> {
         if idx.strict_sub(start) >= 3 {
             return None;
         }
-        let letter = u32::from(ch.to_ascii_uppercase())
-            .checked_sub(u32::from('A'))?
-            .checked_add(1)?;
-        col = col.checked_mul(26)?.checked_add(letter)?;
+        let letter = u32::from(ch.to_ascii_uppercase().strict_sub(b'A').strict_add(1));
+        col = col.strict_mul(26).strict_add(letter);
         idx = idx.strict_add(1);
     }
     if idx == start || !(1..=0x4000_u32).contains(&col) {
@@ -1862,11 +1824,7 @@ fn parse_u32(value: &str, field: &str) -> Result<u32> {
     )
 }
 fn parse_xml_bool(name: &str, value: &str) -> Result<bool> {
-    match value {
-        "0" | "false" => Ok(false),
-        "1" | "true" => Ok(true),
-        _ => Err(fmt_err!("worksheet {name} boolean 오류: {value}")),
-    }
+    parse_bool_attr(value).ok_or_else(|| fmt_err!("worksheet {name} boolean 오류: {value}"))
 }
 fn push_xml_esc(out: &mut String, text: &str, is_attr: bool) {
     let mut start = 0_usize;
@@ -1982,29 +1940,11 @@ fn xml_escaped_len(text: &str, is_attr: bool, ctx: &str) -> Result<usize> {
     let bytes = text.as_bytes();
     let mut total = bytes.len();
     for (idx, &byte) in bytes.iter().enumerate() {
-        match byte {
-            0x00..=0x7F => {
-                ensure_fmt!(
-                    byte >= 0x20 || matches!(byte, b'\t' | b'\n' | b'\r'),
-                    "{ctx}: XML 1.0 미허용 U+{byte:04X}"
-                );
-                if let Some(rep) = xml_esc_rep(byte, is_attr) {
-                    total = total.strict_add(rep.len().strict_sub(1));
-                }
-            }
-            0xEF => {
-                if let Some(&[0xBF, third @ (0xBE | 0xBF)]) =
-                    bytes.get(idx.strict_add(1)..idx.strict_add(3))
-                {
-                    let code = if third == 0xBE {
-                        0xFFFE_u32
-                    } else {
-                        0xFFFF_u32
-                    };
-                    bail_fmt!("{ctx}: XML 1.0 미허용 U+{code:04X}");
-                }
-            }
-            _ => {}
+        if let Some(code) = invalid_xml_code(bytes, idx, byte) {
+            bail_fmt!("{ctx}: XML 1.0 미허용 U+{code:04X}");
+        }
+        if let Some(rep) = xml_esc_rep(byte, is_attr) {
+            total = total.strict_add(rep.len().strict_sub(1));
         }
     }
     Ok(total)

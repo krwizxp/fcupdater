@@ -1,3 +1,4 @@
+use alloc::fmt::format;
 use alloc::{borrow::Cow, collections::TryReserveError};
 use core::{
     error::Error,
@@ -10,11 +11,11 @@ macro_rules! fmt_err {
     ($($arg:tt)*) => { $crate::diagnostic::err_fmt(::core::format_args!($($arg)*)) };
 }
 macro_rules! bail_fmt {
-    ($($arg:tt)*) => { return ::core::result::Result::Err($crate::diagnostic::err_fmt(::core::format_args!($($arg)*))) };
+    ($($arg:tt)*) => { return ::core::result::Result::Err($crate::diagnostic::fmt_err!($($arg)*)) };
 }
 macro_rules! ensure_fmt {
     ($cond:expr, $($arg:tt)*) => {
-        if !($cond) { return ::core::result::Result::Err($crate::diagnostic::err_fmt(::core::format_args!($($arg)*))); }
+        if !($cond) { return ::core::result::Result::Err($crate::diagnostic::fmt_err!($($arg)*)); }
     };
 }
 macro_rules! bail {
@@ -73,11 +74,6 @@ impl Error for AppError {
             .map(|src| -> &(dyn Error + 'static) { src })
     }
 }
-impl From<String> for AppError {
-    fn from(value: String) -> Self {
-        err(value)
-    }
-}
 impl From<&'static str> for AppError {
     fn from(value: &'static str) -> Self {
         err(value)
@@ -113,16 +109,12 @@ pub(super) fn err(msg: impl Into<Cow<'static, str>>) -> AppError {
 #[cold]
 #[inline(never)]
 pub(super) fn err_fmt(args: fmt::Arguments<'_>) -> AppError {
-    let mut message = String::new();
-    append_fmt(&mut message, args);
-    err(message)
+    err(format(args))
 }
 #[cold]
 #[inline(never)]
 pub(super) fn err_fmt_with_source(args: fmt::Arguments<'_>, source: BoxError) -> AppError {
-    let mut message = String::new();
-    append_fmt(&mut message, args);
-    AppError::context_boxed(Cow::Owned(message), source)
+    AppError::context_boxed(Cow::Owned(format(args)), source)
 }
 pub(super) fn err_src(
     context: impl Into<Cow<'static, str>>,

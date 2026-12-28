@@ -7,9 +7,9 @@ use crate::{
     master_sheet::{ChangeRow, StoreRow},
 };
 use core::fmt::NumBuffer;
-const START_ROW: u32 = 4;
+pub(super) const START_ROW: u32 = 4;
 const TPL_ROW: u32 = 243;
-const LAST_COL: u32 = 13;
+pub(super) const LAST_COL: u32 = 13;
 const FUEL_COLS: [(u32, u32, u32, &str, &str); 3] = [
     (5, 6, 7, "E", "F"),
     (8, 9, 10, "H", "I"),
@@ -26,7 +26,7 @@ pub(super) struct ChangeLogUpdater<'sheet, 'shared, 'data, 'source> {
 impl ChangeLogUpdater<'_, '_, '_, '_> {
     pub(super) fn update(&mut self) -> Result<u32> {
         ensure(
-            self.worksheet.has_any_row_format(TPL_ROW, LAST_COL),
+            self.worksheet.has_change_template(TPL_ROW, 5, LAST_COL),
             "변경내역 243행 고정 style template 없음",
         )?;
         self.shared_string_table.set_cell(
