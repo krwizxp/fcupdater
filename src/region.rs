@@ -25,13 +25,13 @@ pub(super) const TARGET_REGIONS: [TargetRegion; TARGET_REGION_COUNT] = [
 ];
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum TargetRegion {
-    Asan,
-    Boryeong,
-    Cheonan,
-    Cheongju,
-    Daejeon,
-    Gongju,
-    Sejong,
+    Asan = 5,
+    Boryeong = 4,
+    Cheonan = 6,
+    Cheongju = 2,
+    Daejeon = 0,
+    Gongju = 3,
+    Sejong = 1,
 }
 #[derive(Clone, Copy)]
 pub(super) enum TargetRegionPolicy {
@@ -41,17 +41,6 @@ pub(super) enum TargetRegionPolicy {
 impl TargetRegion {
     pub(super) fn from_label(label: &str) -> Option<Self> {
         TARGET_REGIONS.into_iter().find(|reg| reg.label() == label)
-    }
-    const fn index(self) -> usize {
-        match self {
-            Self::Daejeon => 0,
-            Self::Sejong => 1,
-            Self::Cheongju => 2,
-            Self::Gongju => 3,
-            Self::Boryeong => 4,
-            Self::Asan => 5,
-            Self::Cheonan => 6,
-        }
     }
     pub(super) const fn label(self) -> &'static str {
         match self {
@@ -68,10 +57,10 @@ impl TargetRegion {
     where
         T: Copy,
     {
-        *or_abort(values.get(self.index()))
+        *or_abort(values.get(self as usize))
     }
     pub(super) fn value_mut<T>(self, values: &mut [T; TARGET_REGION_COUNT]) -> &mut T {
-        or_abort(values.get_mut(self.index()))
+        or_abort(values.get_mut(self as usize))
     }
 }
 fn daejeon_region(district: &str) -> Option<TargetRegion> {

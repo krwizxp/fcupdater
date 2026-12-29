@@ -357,7 +357,10 @@ impl TempArchivePromotion<'_> {
         }
         Err(err_src(msg, source))
     }
-    fn promote(mut self) -> Result<()> {
+    fn promote(
+        mut self,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] parent: &Path,
+    ) -> Result<()> {
         self.temp_archive.validate_path_identity()?;
         #[cfg(target_os = "windows")]
         self.backup_archive.validate_path_identity()?;
@@ -418,11 +421,6 @@ impl TempArchivePromotion<'_> {
             .map_err(|src| path_err("교체된 원본 정리 실패", captured, src))?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let parent = self
-                .target_xlsx
-                .parent()
-                .filter(|path| !path.is_empty())
-                .unwrap_or_else(|| Path::new("."));
             fs::File::open(parent)
                 .and_then(|file| file.sync_all())
                 .map_err(|src| path_err("폴더 sync 실패", parent, src))?;
@@ -986,7 +984,10 @@ impl XlsxContainer {
                 target_xlsx,
                 temp_archive: &mut tmp_archive,
             }
-            .promote()
+            .promote(
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                parent,
+            )
         })();
         let Err(source) = result else {
             return Ok(());
@@ -1094,11 +1095,8 @@ impl XlsxContainer {
         let rels_xml = self.text("xl/worksheets/_rels/sheet1.xml.rels")?;
         let mut rels = [const { None }; SHEET_RELS.len()];
         validate_relationship_set(rels_xml, "sheet1.xml.rels", &SHEET_RELS, &mut rels, self)?;
-        let rid = rels
-            .first_mut()
-            .and_then(Option::take)
-            .ok_or("drawing Id 없음")?
-            .into_owned();
+        let [drawing] = rels;
+        let rid = drawing.ok_or("drawing Id 없음")?.into_owned();
         validate_empty_xml_root(
             self.text("xl/drawings/drawing1.xml")?,
             "xdr:wsDr",

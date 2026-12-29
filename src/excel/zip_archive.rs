@@ -56,7 +56,7 @@ const CRC32_TABLES: [[u32; 256]; 8] = {
     }
     tables
 };
-const DEFLATE_MAX_BITS: usize = 15;
+const DEFLATE_MAX_BITS: usize = DEFLATE_MAX_BITS_U8 as usize;
 const DEFLATE_MAX_BITS_U8: u8 = 15;
 const DISTANCE_SYMBOLS: usize = 30;
 const EOCD_LEN: usize = 22;
@@ -184,31 +184,28 @@ impl StreamingZipWriter<'_> {
                 .filter(|entry| entry.uncompressed_len == uncomp)
             {
                 let comp = raw.compressed.len();
-                let comp_u32 = to_u32(comp, "ZIP 압축 크기")?;
                 let crc32 = raw.crc32;
-                self.write_local_header(part.name, crc32, comp_u32, uncomp_u32, comp)?;
+                let comp_u32 = self.write_local_header(part.name, crc32, uncomp_u32, comp)?;
                 IoWrite::write_all(&mut self.file, &raw.compressed).map_err(|src| {
                     path_err("xlsx raw 압축 데이터 쓰기 실패", self.archive_path, src)
                 })?;
-                self.bytes_written = self.bytes_written.strict_add(comp);
                 (comp_u32, crc32)
             } else {
                 let Some(plan) = self.deflate_workspace.plan(&part.bytes)? else {
                     bail_fmt!("고정 XLSX part 압축 한도 초과: {}", part.name);
                 };
                 let comp = plan.len();
-                let comp_u32 = to_u32(comp, "ZIP 압축 크기")?;
                 let crc32 = plan.crc32();
-                self.write_local_header(part.name, crc32, comp_u32, uncomp_u32, comp)?;
+                let comp_u32 = self.write_local_header(part.name, crc32, uncomp_u32, comp)?;
                 let actual = plan.write_to(&mut self.file)?;
                 ensure_fmt!(
                     actual == comp,
                     "ZIP deflate 크기 불일치: expected={comp}, actual={actual}"
                 );
-                self.bytes_written = self.bytes_written.strict_add(comp);
                 self.deflate_workspace.recycle(plan);
                 (comp_u32, crc32)
             };
+            self.bytes_written = self.bytes_written.strict_add(comp_u32 as usize);
             entries.push((comp_u32, crc32, local_off, part, uncomp_u32));
         }
         let cd_off = to_u32(self.bytes_written, "ZIP 중앙 디렉터리 offset")?;
@@ -283,10 +280,10 @@ impl StreamingZipWriter<'_> {
         &mut self,
         name: &str,
         crc32: u32,
-        comp_u32: u32,
         uncomp_u32: u32,
         comp: usize,
-    ) -> Result<()> {
+    ) -> Result<u32> {
+        let comp_u32 = to_u32(comp, "ZIP 압축 크기")?;
         let hdr_len = LFH_LEN
             .checked_add(name.len())
             .ok_or("ZIP local header 길이 계산 실패")?;
@@ -306,7 +303,8 @@ impl StreamingZipWriter<'_> {
             name.len(),
         )?;
         self.header_buffer.extend_from_slice(name.as_bytes());
-        self.write_header_buffer("xlsx local header 쓰기 실패")
+        self.write_header_buffer("xlsx local header 쓰기 실패")?;
+        Ok(comp_u32)
     }
 }
 impl ZipEntry<'_> {
@@ -542,19 +540,14 @@ impl ZipPkg<'_> {
                 .array_windows::<4>()
                 .rposition(|win| *win == eocd_sig)
                 .ok_or("ZIP EOCD를 찾지 못했습니다.")?;
-            let (eocd, _) = split_header_at::<EOCD_LEN>(
+            let (eocd, comment) = split_header_at::<EOCD_LEN>(
                 tail_bytes.as_slice(),
                 rel,
                 "ZIP EOCD header 범위 오류",
             )?;
-            let offset = tail_start.strict_add(rel);
             let comment_len = usize::from(read_u16(eocd, 20)?);
-            if offset
-                .checked_add(EOCD_LEN)
-                .and_then(|val| val.checked_add(comment_len))
-                == Some(archive_len)
-            {
-                break (offset, rel, eocd);
+            if comment_len == comment.len() {
+                break (tail_start.strict_add(rel), rel, eocd);
             }
             search_len = rel;
         };

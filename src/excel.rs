@@ -10,15 +10,7 @@ macro_rules! xp {
         ($n, PartRole::$r, None)
     };
     ($n:expr, $r:ident, s $t:expr) => {
-        (
-            $n,
-            PartRole::$r,
-            Some(concat!(
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.",
-                $t,
-                "+xml"
-            )),
-        )
+        xp!($n, $r, o concat!("spreadsheetml.", $t))
     };
     ($n:expr, $r:ident, o $t:expr) => {
         (

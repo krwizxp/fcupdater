@@ -10,7 +10,7 @@ use crate::diagnostic::{Result, bail, ensure, err, err_src, or_abort, push_vec, 
 use core::{
     array::from_fn,
     iter::{chain, once, repeat_n, zip},
-    mem::{self, DropGuard},
+    mem,
     range::Range,
 };
 use std::{io::Write as IoWrite, process, sync::LazyLock};
@@ -63,10 +63,9 @@ const LEN_SYM_TABLE: [u16; 256] = {
 };
 static FIXED_DECODE_TREES: LazyLock<(DecodeHuffman, Option<DecodeHuffman>)> = LazyLock::new(|| {
     let lit_lens: [u8; FIX_LIT] = from_fn(|sym| match sym {
-        0..=143 | 280..=287 => 8,
         144..=255 => 9,
         256..=279 => 7,
-        _ => 0,
+        _ => 8,
     });
     let lit = or_abort(
         DecodeHuffman::from_lengths(&lit_lens, false).unwrap_or_else(|_| process::abort()),
@@ -491,7 +490,7 @@ impl InflateState<'_> {
     }
 }
 impl DynamicFrequencies {
-    fn collect(&mut self, tokens: &[u32]) -> (bool, usize) {
+    fn collect(&mut self, tokens: &[u32]) -> Result<(bool, usize)> {
         *at_mut(&mut self.literal, 256) = 1;
         let (mut fixed_bits, mut has_dist) = (3_usize, false);
         for &tok in tokens {
@@ -499,7 +498,7 @@ impl DynamicFrequencies {
                 let byte = (tok & 0xFF) as u16;
                 let freq = at_mut(&mut self.literal, usize::from(byte));
                 *freq = freq.strict_add(1);
-                fixed_bits = fixed_bits.strict_add(if byte <= 143 { 8 } else { 9 });
+                fixed_bits = fixed_bits.strict_add(usize::from(fixed_symbol(byte)?.1));
             } else {
                 let (ls, _, lb, ds, _, db) = decode_match_token(tok);
                 let lf = at_mut(&mut self.literal, usize::from(ls));
@@ -507,14 +506,14 @@ impl DynamicFrequencies {
                 let df = at_mut(&mut self.distance, usize::from(ds));
                 *df = df.strict_add(1);
                 fixed_bits = fixed_bits
-                    .strict_add(if ls <= 279 { 7 } else { 8 })
+                    .strict_add(usize::from(fixed_symbol(ls)?.1))
                     .strict_add(usize::from(lb))
                     .strict_add(5)
                     .strict_add(usize::from(db));
                 has_dist = true;
             }
         }
-        (has_dist, fixed_bits.strict_add(7))
+        Ok((has_dist, fixed_bits.strict_add(7)))
     }
     fn encoded_bit_len(&self, plan: &DynamicDeflatePlan) -> usize {
         let mut bits = 17_usize.strict_add(plan.code_length_count.strict_mul(3));
@@ -783,7 +782,7 @@ impl DeflateWorkspace {
                 distance: [0_u32; DIST_SYMS],
                 literal: [0_u32; LIT_SYMS],
             };
-            let (has_dist, fixed_bits) = freqs.collect(chunk);
+            let (has_dist, fixed_bits) = freqs.collect(chunk)?;
             let dyn_plan = if has_dist {
                 let state = self.huffman_state.get_or_insert_with(|| {
                     Box::new(HuffmanBuildState {
@@ -857,33 +856,29 @@ impl DeflateWorkspace {
         self.tokens = plan.tokens;
     }
     fn tokens(&mut self, bytes: &[u8]) -> Result<Option<(Vec<u32>, u32)>> {
-        let ws = self;
-        ws.prepare_for_input(bytes.len())?;
-        let mut tokens = DropGuard::new(mem::take(&mut ws.tokens), |buf| {
-            ws.tokens = buf;
-        });
-        let bias = ws.position_bias;
-        ws.position_bias = u32::try_from(bytes.len())
+        self.prepare_for_input(bytes.len())?;
+        let bias = self.position_bias;
+        self.position_bias = u32::try_from(bytes.len())
             .ok()
             .and_then(|len| bias.checked_add(len))
             .and_then(|end| end.checked_add(1))
             .unwrap_or(0);
-        let (head, previous, budget) = (&mut ws.head, &mut ws.previous, &mut ws.work_budget);
+        let (head, previous, budget) = (&mut self.head, &mut self.previous, &mut self.work_budget);
         let mut pos = 0_usize;
         while pos < bytes.len() {
             let (mut best_len, mut best_dist) = (0_usize, 0_usize);
             let pos_hash = hash3(bytes, pos);
             if let Some(hash) = pos_hash
-                && let Some(&head_cand) = head.get(hash)
+                && let Some(mut cand) = head
+                    .get(hash)
+                    .and_then(|value| value.checked_sub(bias))
+                    .map(|value| value as usize)
             {
-                let mut cand = head_cand
-                    .checked_sub(bias)
-                    .map_or(usize::MAX, |val| val as usize);
                 let min_cand = pos.saturating_sub(MAX_DIST);
                 let max_len = bytes.len().strict_sub(pos).min(MAX_MATCH);
                 let nice_len = 128_usize.min(max_len);
                 let (mut best_tail, mut chain_len) = (None, 0_usize);
-                while cand >= min_cand && cand < pos && chain_len < MAX_CHAIN {
+                while (min_cand..pos).contains(&cand) && chain_len < MAX_CHAIN {
                     let Some(rem) = budget.checked_sub(1) else {
                         return Ok(None);
                     };
@@ -945,7 +940,7 @@ impl DeflateWorkspace {
                 let tok = 0x8000_0000
                     | (u32::from(best_len.strict_sub(3).to_le_bytes()[0]) << 16_u32)
                     | (u32::from(u16::from_le_bytes([dl, dh])) & 0x7FFF);
-                push_vec(&mut tokens, tok, TOK_CHUNK, "deflate token")?;
+                push_vec(&mut self.tokens, tok, TOK_CHUNK, "deflate token")?;
                 let next_pos = pos.checked_add(best_len).ok_or("deflate 위치 계산 실패")?;
                 if best_len <= 4 {
                     for ins in pos.strict_add(1)..next_pos {
@@ -955,12 +950,17 @@ impl DeflateWorkspace {
                 pos = next_pos;
             } else {
                 let &byte = bytes.get(pos).ok_or("deflate literal 범위 오류")?;
-                push_vec(&mut tokens, u32::from(byte), TOK_CHUNK, "deflate token")?;
+                push_vec(
+                    &mut self.tokens,
+                    u32::from(byte),
+                    TOK_CHUNK,
+                    "deflate token",
+                )?;
                 pos = pos.strict_add(1);
             }
         }
         Ok(Some((
-            DropGuard::dismiss(tokens),
+            mem::take(&mut self.tokens),
             !crc32_update(u32::MAX, bytes),
         )))
     }
@@ -987,9 +987,8 @@ fn build_huffman_lengths(
     or_abort(state.depths.get_mut(..sym_cnt)).fill(0);
     (state.heap_len, state.heap_max, state.max_symbol) = (0, node_cap, 0);
     or_abort(state.frequencies.get_mut(..sym_cnt)).copy_from_slice(frequencies);
-    for (sym, &freq) in frequencies.iter().enumerate() {
+    for (sym_u16, &freq) in (0_u16..).zip(frequencies) {
         if freq != 0 {
-            let sym_u16 = or_abort(u16::try_from(sym).ok());
             state.heap_len = state.heap_len.strict_add(1);
             *at_mut(&mut state.heap, state.heap_len) = sym_u16;
             state.max_symbol = sym_u16;
@@ -1160,6 +1159,15 @@ fn hash3(bytes: &[u8], pos: usize) -> Option<usize> {
             & HASH_SIZE.strict_sub(1),
     )
 }
+fn fixed_symbol(symbol: u16) -> Result<(u16, u8)> {
+    Ok(match symbol {
+        0..=143 => (0x30_u16.strict_add(symbol), 8),
+        144..=255 => (0x190_u16.strict_add(symbol.strict_sub(144)), 9),
+        256..=279 => (symbol.strict_sub(256), 7),
+        280..=287 => (0xc0_u16.strict_add(symbol.strict_sub(280)), 8),
+        _ => bail!("deflate fixed symbol 범위 오류"),
+    })
+}
 fn reverse_low_bits(value: u16, count: u8) -> u16 {
     value
         .reverse_bits()
@@ -1199,13 +1207,7 @@ fn write_deflate_tokens(
     }
 }
 fn write_fixed_symbol(writer: &mut BitWriter<'_>, symbol: u16) -> Result<()> {
-    let (code, bits) = match symbol {
-        0..=143 => (0x30_u16.strict_add(symbol), 8),
-        144..=255 => (0x190_u16.strict_add(symbol.strict_sub(144)), 9),
-        256..=279 => (symbol.strict_sub(256), 7),
-        280..=287 => (0xc0_u16.strict_add(symbol.strict_sub(280)), 8),
-        _ => bail!("deflate fixed symbol 범위 오류"),
-    };
+    let (code, bits) = fixed_symbol(symbol)?;
     writer.write_bits(u32::from(reverse_low_bits(code, bits)), bits)
 }
 #[inline]

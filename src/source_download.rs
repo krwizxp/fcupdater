@@ -21,7 +21,6 @@ cfg_select! {
         compile_error!("fcupdater supports only Windows, Linux, and macOS.");
     }
 }
-const ERR_PREVIEW: usize = 512;
 const MAX_BODY: u32 = 32 * 1024 * 1024;
 const HTTP_MAX_BODY_BYTES: usize = MAX_BODY as usize;
 const MAX_HEADER: u32 = 256 * 1024;
@@ -302,8 +301,7 @@ impl SourceDownload {
                 false,
             )?;
             if !response.starts_with(&CFB_SIG) {
-                let preview =
-                    String::from_utf8_lossy(response.get(..ERR_PREVIEW).unwrap_or(&response));
+                let preview = String::from_utf8_lossy(preview_bytes(&response));
                 bail_fmt!("다운로드 응답이 OLE2.xls 파일이 아닙니다: {preview}");
             }
             Ok(response)
@@ -427,7 +425,7 @@ impl SourceDownload {
             jar.add_cookie(name.trim_ascii(), ck_val.trim_ascii())?;
         }
         if !(200..300).contains(&status) {
-            let preview = String::from_utf8_lossy(body.get(..ERR_PREVIEW).unwrap_or(&body));
+            let preview = String::from_utf8_lossy(preview_bytes(&body));
             bail_fmt!("HTTP {status}: {preview}");
         }
         Ok(body)
@@ -444,6 +442,9 @@ fn checked_http_buffer_len(
         .ok_or_else(|| fmt_err!("HTTP {label} 크기 계산 실패"))?;
     ensure_fmt!(next <= limit, "HTTP {label} 크기 한도({limit}) 초과");
     Ok(next)
+}
+fn preview_bytes(body: &[u8]) -> &[u8] {
+    body.get(..512).unwrap_or(body)
 }
 const fn hex_digit(nibble: u8) -> u8 {
     b'0'.strict_add(nibble)

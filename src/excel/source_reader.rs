@@ -165,14 +165,13 @@ impl SourceReader {
         let mut wb_entry = None;
         for entry in chunks {
             let name_len = usize::from(read_u16_le(entry, 0x40)?);
-            let obj_type = *entry.get(0x42).ok_or("CFB object_type 범위 오류")?;
+            let obj_type = entry[0x42];
             ensure_fmt!(
                 matches!(obj_type, OBJ_UNUSED | 1 | OBJ_STREAM | 5),
                 "CFB object_type 오류: {obj_type}"
             );
             let start_sector = read_u32_le(entry, 0x74)?;
-            let stream_size =
-                u64::from_le_bytes(read_le_chunk::<8>(entry, 0x78).ok_or("u64 범위 오류")?);
+            let stream_size = u64::from_le_bytes(*entry.last_chunk::<8>().ok_or("u64 범위 오류")?);
             ensure_fmt!(
                 u32::try_from(stream_size).is_ok(),
                 "CFB stream size 상위 32비트 오류: {stream_size}"
@@ -295,26 +294,22 @@ impl From<Vec<u8>> for SourceReader {
     }
 }
 impl SstChunkReader<'_, '_> {
-    fn ensure_available(&mut self) -> Result<()> {
+    fn ensure_available(&mut self) -> Result<&[u8]> {
         while let Some(chunk) = self.chunks.get(self.chunk_index) {
-            if self.offset_in_chunk < chunk.len() {
-                break;
+            if let Some(data) = chunk.get(self.offset_in_chunk..)
+                && !data.is_empty()
+            {
+                return Ok(data);
             }
             self.chunk_index = self.chunk_index.strict_add(1);
             self.offset_in_chunk = 0;
         }
-        ensure(
-            self.chunk_index < self.chunks.len(),
-            "SST data가 예상보다 짧습니다.",
-        )
+        Err(err("SST data가 예상보다 짧습니다."))
     }
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        self.ensure_available()?;
         let bytes = self
-            .chunks
-            .get(self.chunk_index)
-            .and_then(|chunk| chunk.get(self.offset_in_chunk..))
-            .and_then(|rem| rem.first_chunk::<N>())
+            .ensure_available()?
+            .first_chunk::<N>()
             .copied()
             .ok_or("SST 숫자 필드가 record 경계를 넘습니다.")?;
         self.offset_in_chunk = self.offset_in_chunk.strict_add(N);
@@ -409,12 +404,7 @@ impl SstChunkReader<'_, '_> {
     }
     fn skip_bytes(&mut self, mut rem: usize) -> Result<()> {
         while rem > 0 {
-            self.ensure_available()?;
-            let chunk = *self
-                .chunks
-                .get(self.chunk_index)
-                .ok_or("SST chunk 범위 오류")?;
-            let take = chunk.len().strict_sub(self.offset_in_chunk).min(rem);
+            let take = self.ensure_available()?.len().min(rem);
             self.offset_in_chunk = self.offset_in_chunk.strict_add(take);
             rem = rem.strict_sub(take);
         }

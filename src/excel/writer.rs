@@ -373,15 +373,12 @@ impl Workbook {
         self.master_sheet
             .set_formula_cached_value_at(2, 10, Some(&cache))?;
         let denom = gas_q.strict_add(prem_q);
-        let gas_term = (denom != 0)
-            .then(|| gas_q.checked_mul(gas_w).ok_or("혼합 옥탄가 overflow"))
-            .transpose()?;
+        let gas_term = (denom != 0).then(|| gas_q.strict_mul(gas_w));
         for (row, weight) in [(11, prem_w), (12, dsl_w)] {
             let cached = gas_term
                 .map(|gt| -> Result<&str> {
-                    let num = prem_q
-                        .checked_mul(weight)
-                        .and_then(|pr| gt.checked_add(pr))
+                    let num = gt
+                        .checked_add(prem_q.strict_mul(weight))
                         .ok_or("혼합 옥탄가 overflow")?;
                     format_excel_ratio_into(
                         &mut cache,

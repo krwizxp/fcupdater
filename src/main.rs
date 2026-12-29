@@ -12,10 +12,10 @@ cfg_select! {
         use std::os::windows::fs::OpenOptionsExt as _;
     }
     any(target_os = "linux", target_os = "macos") => {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     }
 }
-use temp_entry::{configure_no_follow, validate_regular_file};
+use temp_entry::{configure_no_follow, validate_open_file};
 use update_run::UpdateRun;
 mod change_log;
 mod diagnostic;
@@ -79,13 +79,12 @@ fn main() -> Result<()> {
     let run_lock = lock_opts
         .open(Path::new(".fcupdater.lock"))
         .map_err(|src| err_src("실행 잠금 파일 열기 실패", src))?;
-    let lock_val =
-        validate_regular_file(&run_lock).map_err(|src| err_src("실행 잠금 파일 검증 실패", src))?;
+    let validated_lock =
+        validate_open_file(run_lock).map_err(|src| err_src("실행 잠금 파일 검증 실패", src))?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    (lock_val.0.mode() & 0o022 == 0).ok_or("실행 잠금 파일 group/other 쓰기 권한 불가")?;
-    #[cfg(target_os = "windows")]
-    let (_, _) = lock_val;
-    match run_lock.try_lock() {
+    (validated_lock.permissions.mode() & 0o022 == 0)
+        .ok_or("실행 잠금 파일 group/other 쓰기 권한 불가")?;
+    match validated_lock.file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Err(err("다른 fcupdater 실행이 진행 중입니다.")),
         Err(TryLockError::Error(src)) => return Err(err_src("실행 잠금 획득 실패", src)),
