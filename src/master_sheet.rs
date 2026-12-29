@@ -162,11 +162,39 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
             &mut bufs.formula,
         )?;
         bufs.cache.clear();
-        let qty = ctx.quantities;
         let has_total = ctx.unit_price_denominator.is_some()
-            && append_fuel_total(&mut bufs.cache, qty.gasoline, prices.gasoline, "휘발유")
-            && append_fuel_total(&mut bufs.cache, qty.premium, prices.premium, "고급유")
-            && append_fuel_total(&mut bufs.cache, qty.diesel, prices.diesel, "경유");
+            && fuel_amounts(ctx.quantities, prices).all(|(label, amount)| {
+                let Some(total) = amount else {
+                    return false;
+                };
+                let parts = &mut bufs.cache;
+                let rounded = total
+                    .strict_add(SCALE_SQ.div_euclid(2).strict_sub(i128::from(total < 0)))
+                    .div_euclid(SCALE_SQ);
+                if !parts.is_empty() {
+                    parts.push_str(" / ");
+                }
+                parts.extend([label, " "]);
+                if rounded < 0 {
+                    parts.push('-');
+                }
+                let mut num_buf = NumBuffer::new();
+                let digits = rounded.unsigned_abs().format_into(&mut num_buf);
+                let mut grp = match digits.len().rem_euclid(3) {
+                    0 => 3,
+                    rem => rem,
+                };
+                for byte in digits.bytes() {
+                    if grp == 0 {
+                        parts.push(',');
+                        grp = 3;
+                    }
+                    parts.push(char::from(byte));
+                    grp = grp.strict_sub(1);
+                }
+                parts.push('원');
+                true
+            });
         self.apply_formula_cache(
             (row, 15),
             follow,
@@ -308,20 +336,12 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
             .ok_or("지역 보정률 100% 초과")?;
         let total_price = if ctx.unit_price_denominator.is_some() {
             let (mut total, mut complete) = (0_i128, true);
-            for (qty, price) in [
-                (ctx.quantities.gasoline, adjusted_prices.gasoline),
-                (ctx.quantities.premium, adjusted_prices.premium),
-                (ctx.quantities.diesel, adjusted_prices.diesel),
-            ] {
-                if qty > 0 {
-                    let Some(fp) = price else {
-                        complete = false;
-                        break;
-                    };
-                    total = total
-                        .checked_add(i128::from(qty).strict_mul(i128::from(fp)))
-                        .ok_or("유류비 합계 overflow")?;
-                }
+            for (_, amount) in fuel_amounts(ctx.quantities, adjusted_prices) {
+                let Some(value) = amount else {
+                    complete = false;
+                    break;
+                };
+                total = total.checked_add(value).ok_or("유류비 합계 overflow")?;
             }
             complete.then_some(total)
         } else {
@@ -752,39 +772,23 @@ impl<'source> MasterSheetUpdater<'source> {
         Ok(())
     }
 }
-fn append_fuel_total(parts: &mut String, qty: i64, price: Option<i64>, label: &str) -> bool {
-    if qty <= 0 {
-        return true;
-    }
-    let Some(total) = price.map(|val| i128::from(qty).strict_mul(i128::from(val))) else {
-        return false;
-    };
-    let rounded = total
-        .strict_add(SCALE_SQ.div_euclid(2).strict_sub(i128::from(total < 0)))
-        .div_euclid(SCALE_SQ);
-    if !parts.is_empty() {
-        parts.push_str(" / ");
-    }
-    parts.extend([label, " "]);
-    if rounded < 0 {
-        parts.push('-');
-    }
-    let mut num_buf = NumBuffer::new();
-    let digits = rounded.unsigned_abs().format_into(&mut num_buf);
-    let mut grp = match digits.len().rem_euclid(3) {
-        0 => 3,
-        rem => rem,
-    };
-    for byte in digits.bytes() {
-        if grp == 0 {
-            parts.push(',');
-            grp = 3;
-        }
-        parts.push(char::from(byte));
-        grp = grp.strict_sub(1);
-    }
-    parts.push('원');
-    true
+fn fuel_amounts(
+    quantities: FuelValues<i64>,
+    prices: FuelValues<Option<i64>>,
+) -> impl Iterator<Item = (&'static str, Option<i128>)> {
+    [
+        ("휘발유", quantities.gasoline, prices.gasoline),
+        ("고급유", quantities.premium, prices.premium),
+        ("경유", quantities.diesel, prices.diesel),
+    ]
+    .into_iter()
+    .filter(|&(_, qty, _)| qty > 0)
+    .map(|(label, qty, price)| {
+        (
+            label,
+            price.map(|val| i128::from(qty).strict_mul(i128::from(val))),
+        )
+    })
 }
 fn format_scaled_value_into(text: &mut String, value: i128, scale: i128) {
     text.clear();
