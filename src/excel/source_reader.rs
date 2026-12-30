@@ -155,10 +155,7 @@ impl SourceReader {
     ) -> Result<Cow<'source, [u8]>> {
         let (dir_stream, dir_last) =
             read_fat_chain(&self.0, fat, hdr.first_dir, None, "CFB 디렉터리")?;
-        ensure(
-            dir_last.is_none() || dir_last != mini_last,
-            "CFB 디렉터리와 Mini FAT sector 겹침",
-        )?;
+        ensure(dir_last != mini_last, "CFB 디렉터리와 Mini FAT sector 겹침")?;
         let (chunks, &[]) = dir_stream.as_ref().as_chunks::<128>() else {
             bail!("CFB 디렉터리 stream 길이 오류");
         };

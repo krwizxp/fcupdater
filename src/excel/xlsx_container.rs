@@ -126,6 +126,18 @@ const EXCEL_THEME_XML: &str = include_str!("excel_theme.xml");
 const EXCEL_CT_XML: &str = include_str!("excel_content_types.xml");
 const EXCEL_ROOT_RELS_XML: &str = include_str!("excel_root_rels.xml");
 const EXCEL_WB_RELS_XML: &str = include_str!("excel_workbook_rels.xml");
+const CANONICAL_CORE_XML: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
+    "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    "</cp:coreProperties>"
+);
+const CANONICAL_APP_XML: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
+    "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">",
+    "<Application>",
+    env!("CARGO_PKG_NAME"),
+    "</Application><ScaleCrop>false</ScaleCrop><HeadingPairs><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>워크시트</vt:lpstr></vt:variant><vt:variant><vt:i4>2</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>유류비</vt:lpstr><vt:lpstr>변경내역</vt:lpstr></vt:vector></TitlesOfParts><LinksUpToDate>false</LinksUpToDate><SharedDoc>false</SharedDoc><HyperlinksChanged>false</HyperlinksChanged></Properties>"
+);
 const CORE_PROPS: [&str; 9] = [
     "dc:title",
     "dc:subject",
@@ -492,7 +504,7 @@ impl XlsxContainer {
         let wb_xml = self.text("xl/workbook.xml")?;
         let root =
             validate_spreadsheet_xml_document(wb_xml, "workbook", "workbook.xml", true, None)?;
-        (required_xml_attr(root.raw, "xmlns:r", "workbook.xml")?.as_ref() == OFFICE_DOC_REL_NS)
+        (required_xml_attr(&root, "xmlns:r", "workbook.xml")?.as_ref() == OFFICE_DOC_REL_NS)
             .ok_or("workbook.xml xmlns:r 오류")?;
         let mut sc = XmlScanner::new(wb_xml);
         sc.skip_to(root.end.strict_add(1));
@@ -532,7 +544,7 @@ impl XlsxContainer {
             )?;
             let mut props_attrs = [None, None, None];
             XmlAttrScanner::parse_into(
-                props.opening.raw,
+                &props.opening,
                 &["date1904", "backupFile", "showObjects"],
                 &mut props_attrs,
                 "workbookPr",
@@ -637,13 +649,8 @@ impl XlsxContainer {
                 uncompressed_len: STYLE_LEN,
             });
         }
-        let core_bytes = {
+        {
             let core_in = self.text("docProps/core.xml")?;
-            let mut core_xml = str_cap(480, "core.xml")?;
-            core_xml.push_str(concat!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
-                "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
-            ));
             let mut core_vals = [false; CORE_PROPS.len()];
             let (mut core_sc, core_root) = scan_xml_root(core_in, "cp:coreProperties", "core.xml")?;
             while let Some(el) = core_sc.next_direct_element_until(&core_root, "core.xml")? {
@@ -659,11 +666,8 @@ impl XlsxContainer {
                     *slot = true;
                 }
             }
-            core_xml.push_str("</cp:coreProperties>");
-            core_xml.into_bytes()
-        };
-        self.replace_part("docProps/core.xml", core_bytes)?;
-        let app_bytes = {
+        }
+        {
             let app_in = self.text("docProps/app.xml")?;
             let (mut app_sc, app_root) = scan_xml_root(app_in, "Properties", "app.xml")?;
             let mut total_time = None;
@@ -673,11 +677,6 @@ impl XlsxContainer {
                     "TotalTime 중복",
                 )?;
             }
-            let mut app_xml = str_cap(960, "app.xml")?;
-            app_xml.push_str(concat!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n",
-                "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">",
-            ));
             if let Some(body) = total_time {
                 let val = decode_xml_entities(body)?
                     .trim_matches([' ', '\t', '\r', '\n'])
@@ -685,10 +684,15 @@ impl XlsxContainer {
                     .map_err(|src| err_src("TotalTime 해석 실패", src))?;
                 ensure(val >= 0_i32, "TotalTime 음수 불가")?;
             }
-            app_xml.extend(["<Application>", crate::APP_NAME, "</Application><ScaleCrop>false</ScaleCrop><HeadingPairs><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>워크시트</vt:lpstr></vt:variant><vt:variant><vt:i4>2</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>유류비</vt:lpstr><vt:lpstr>변경내역</vt:lpstr></vt:vector></TitlesOfParts><LinksUpToDate>false</LinksUpToDate><SharedDoc>false</SharedDoc><HyperlinksChanged>false</HyperlinksChanged></Properties>"]);
-            app_xml.into_bytes()
-        };
-        self.replace_part("docProps/app.xml", app_bytes)?;
+        }
+        for (path, xml) in [
+            ("docProps/core.xml", CANONICAL_CORE_XML),
+            ("docProps/app.xml", CANONICAL_APP_XML),
+        ] {
+            if self.text(path)? != xml {
+                self.replace_part(path, super::copy_text(xml)?.into_bytes())?;
+            }
+        }
         for (idx, (name, role, _)) in XLSX_PARTS.into_iter().enumerate() {
             let slot = or_abort(self.parts.get_mut(idx));
             let raw_slot = or_abort(self.source_raw.get_mut(idx));
@@ -766,7 +770,7 @@ impl XlsxContainer {
                     [const { None }; 2],
                 );
                 XmlAttrScanner::parse_into(
-                    xf.raw,
+                    &xf,
                     &[
                         "numFmtId",
                         "fontId",
@@ -783,7 +787,7 @@ impl XlsxContainer {
                 )
                 .ok()?;
                 XmlAttrScanner::parse_into(
-                    al.raw,
+                    &al,
                     &[
                         "horizontal",
                         "vertical",
@@ -796,7 +800,7 @@ impl XlsxContainer {
                     "",
                 )
                 .ok()?;
-                XmlAttrScanner::parse_into(pr.raw, &["locked", "hidden"], &mut pa, "").ok()?;
+                XmlAttrScanner::parse_into(&pr, &["locked", "hidden"], &mut pa, "").ok()?;
                 for (slot, val) in key.iter_mut().take(5).zip(&xa) {
                     let tx = val.as_deref()?;
                     if tx.len() > 1 && tx.starts_with('0') {
@@ -1020,7 +1024,8 @@ impl XlsxContainer {
             "Types",
             "http://schemas.openxmlformats.org/package/2006/content-types",
             "[Content_Types].xml",
-            &mut |local, raw| {
+            &mut |tag| {
+                let local = tag.local_name;
                 let (is_def, key_name) = match local {
                     "Default" => (true, "Extension"),
                     "Override" => (false, "PartName"),
@@ -1028,7 +1033,7 @@ impl XlsxContainer {
                 };
                 let mut attrs = [None, None];
                 XmlAttrScanner::parse_into(
-                    raw,
+                    tag,
                     &[key_name, "ContentType"],
                     &mut attrs,
                     "Content_Types",
@@ -1138,7 +1143,7 @@ impl XlsxContainer {
                 .ok_or("workbook sheet 태그 오류")?;
             let mut attrs = [None, None, None, None];
             XmlAttrScanner::parse_into(
-                tag.raw,
+                &tag,
                 &["name", "sheetId", "state", "r:id"],
                 &mut attrs,
                 "sheet",
@@ -1167,7 +1172,7 @@ impl XlsxContainer {
         let mut sc = XmlScanner::new(xml);
         match (drawing_rid, sc.next_start_named("drawing")) {
             (Some(exp_rid), Some(tag)) if tag.name == "drawing" && tag.self_closing => {
-                validate_exact_attrs(tag.raw, &[("r:id", exp_rid)], format_args!("drawing"))?;
+                validate_exact_attrs(&tag, &[("r:id", exp_rid)], format_args!("drawing"))?;
                 let span = tag.start..tag.end.strict_add(1);
                 sc.skip_to(span.end);
                 ensure(
@@ -1232,12 +1237,12 @@ fn path_to_wide(path: &Path) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 fn required_xml_attr<'tag>(
-    tag: &'tag str,
+    tag: &XmlTag<'tag>,
     attr_name: &str,
     context: &str,
 ) -> Result<Cow<'tag, str>> {
     let mut value = None;
-    let mut attrs = XmlAttrScanner::new(tag)?;
+    let mut attrs = XmlAttrScanner::from_tag(tag);
     while let Some((name, val)) = attrs.next()? {
         ensure_fmt!(
             name != attr_name || value.replace(val).is_none(),
@@ -1272,7 +1277,7 @@ fn style_entries<'text>(
         .next_element_named(group_name)?
         .filter(|item| item.opening.name == group_name && !item.opening.self_closing)
         .ok_or_else(|| fmt_err!("styles.xml {group_name} 태그 오류"))?;
-    let declared = required_xml_attr(el.opening.raw, "count", group_name)?
+    let declared = required_xml_attr(&el.opening, "count", group_name)?
         .parse::<usize>()
         .map_err(|src| fmt_src!(src, "styles.xml {group_name} count 해석 실패"))?;
     let cap = declared.min(el.body.len().div_euclid(entry_name.len().strict_add(3)));
@@ -1350,17 +1355,17 @@ fn validate_empty_xml_root(
     context: &str,
 ) -> Result<()> {
     let (mut sc, root) = scan_xml_root(xml, expected_name, context)?;
-    validate_exact_attrs(root.raw, expected_attrs, format_args!("{context}"))?;
+    validate_exact_attrs(&root, expected_attrs, format_args!("{context}"))?;
     sc.next_direct_element_until(&root, context)?
         .is_none()
         .ok_or_else(|| fmt_err!("{context} XML root 비어 있지 않음"))
 }
 fn validate_exact_attrs(
-    tag: &str,
+    tag: &XmlTag<'_>,
     expected: &[(&str, &str)],
     context: Arguments<'_>,
 ) -> Result<()> {
-    let (mut seen, mut attrs) = (0_u32, XmlAttrScanner::new(tag)?);
+    let (mut seen, mut attrs) = (0_u32, XmlAttrScanner::from_tag(tag));
     while let Some((name, val)) = attrs.next()? {
         let Some((idx, &(_, exp_val))) = expected
             .iter()
@@ -1394,10 +1399,11 @@ fn validate_relationship_set<'xml>(
         "Relationships",
         "http://schemas.openxmlformats.org/package/2006/relationships",
         context,
-        &mut |local, raw| {
+        &mut |tag| {
+            let local = tag.local_name;
             ensure_fmt!(local == "Relationship", "{context} 관계 태그 오류");
             let mut attrs = [None, None, None];
-            XmlAttrScanner::parse_into(raw, &["Id", "Type", "Target"], &mut attrs, context)?;
+            XmlAttrScanner::parse_into(tag, &["Id", "Type", "Target"], &mut attrs, context)?;
             let [id_a, type_a, target_a] = attrs;
             let id = id_a.ok_or_else(|| fmt_err!("{context} 관계 Id 없음"))?;
             ensure_fmt!(!id.is_empty(), "{context} 관계 Id 비어 있음");
@@ -1440,7 +1446,7 @@ pub(super) fn validate_spreadsheet_xml_document<'xml>(
     let (mut sc, root) = scan_xml_root(xml, expected_root, context)?;
     ensure_fmt!(!root.self_closing, "{context} XML root 비어 있음");
     ensure_fmt!(
-        required_xml_attr(root.raw, "xmlns", context)?.as_ref() == SPREADSHEETML_NAMESPACE,
+        required_xml_attr(&root, "xmlns", context)?.as_ref() == SPREADSHEETML_NAMESPACE,
         "{context} root namespace 오류"
     );
     let mut ancestors = [root.name; MAX_XML_NESTING_DEPTH];
@@ -1512,12 +1518,12 @@ fn visit_direct_xml_children<'xml>(
     root_local_name: &str,
     expected_namespace: &str,
     context: &str,
-    visit: &mut dyn FnMut(&'xml str, &'xml str) -> Result<()>,
+    visit: &mut dyn FnMut(&XmlTag<'xml>) -> Result<()>,
 ) -> Result<()> {
     let (mut sc, root) = scan_xml_root(xml, root_local_name, context)?;
     ensure_fmt!(!root.self_closing, "{context} XML root 비어 있음");
     validate_exact_attrs(
-        root.raw,
+        &root,
         &[("xmlns", expected_namespace)],
         format_args!("{context} root"),
     )?;
@@ -1532,7 +1538,7 @@ fn visit_direct_xml_children<'xml>(
             xml_misc_only(child.body, false),
             "{context} XML child 내용 오류"
         );
-        visit(tag.local_name, tag.raw)?;
+        visit(&tag)?;
     }
     Ok(())
 }

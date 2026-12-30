@@ -35,9 +35,8 @@ impl ChangeLogUpdater<'_, '_, '_, '_> {
             2,
             &format!("현행화 일자: {}", self.today),
         )?;
-        let last_row = self.worksheet.row_numbers_from(START_ROW).last;
         self.worksheet
-            .clear_cells_in_rows_through_col(START_ROW, last_row, LAST_COL);
+            .clear_cells_in_rows_through_col(START_ROW, LAST_COL);
         let count = self
             .changes
             .len()

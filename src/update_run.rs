@@ -9,7 +9,7 @@ use crate::{
     },
     master_sheet::{ChangeRow, MasterSheetUpdateResult, MasterSheetUpdater, StoreRow},
     region::{
-        TARGET_REGION_COUNT, TARGET_REGIONS, TargetRegionPolicy, increment_target_region_count,
+        TARGET_REGION_COUNT, TARGET_REGIONS, increment_target_region_count,
         normalize_address_key_into, target_region,
     },
     source_download::SourceDownload,
@@ -41,12 +41,9 @@ impl UpdateRun<'_> {
         };
         let mut scratch = String::new();
         SourceReader::from(source_data).visit_rows(|record| {
-            if let Some(region) = target_region(
-                record.region,
-                record.address,
-                &mut scratch,
-                TargetRegionPolicy::StrictSource,
-            )? {
+            if let Some(region) =
+                target_region::<true>(record.region, record.address, &mut scratch)?
+            {
                 let mut key = String::new();
                 normalize_address_key_into(record.address, &mut key)?;
                 if loaded.index.len() == loaded.index.capacity() {

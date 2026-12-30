@@ -33,11 +33,6 @@ pub(super) enum TargetRegion {
     Gongju = 3,
     Sejong = 1,
 }
-#[derive(Clone, Copy)]
-pub(super) enum TargetRegionPolicy {
-    Flexible,
-    StrictSource,
-}
 impl TargetRegion {
     pub(super) fn from_label(label: &str) -> Option<Self> {
         TARGET_REGIONS.into_iter().find(|reg| reg.label() == label)
@@ -110,13 +105,12 @@ pub(super) fn normalize_address_key_into(addr: &str, out: &mut String) -> Result
     }
     Ok(())
 }
-pub(super) fn target_region(
+pub(super) fn target_region<const STRICT: bool>(
     region: &str,
     address: &str,
     scratch: &mut String,
-    policy: TargetRegionPolicy,
 ) -> Result<Option<TargetRegion>> {
-    if matches!(policy, TargetRegionPolicy::StrictSource) {
+    if STRICT {
         let mut tokens = address.split_whitespace();
         let addr_reg = match tokens.next() {
             Some("대전") => match tokens.next() {

@@ -27,7 +27,7 @@ use core::{
     range::{Range, RangeInclusive},
     result::Result as CoreResult,
 };
-use std::{collections::HashMap, path::Path, process};
+use std::{collections::HashMap, path::Path};
 macro_rules! push_dec {
     ($out:expr, $val:expr) => {
         ($out).push_str(($val).format_into(&mut NumBuffer::new()));
@@ -123,6 +123,12 @@ enum CellType {
     Gen,
     Sst(usize),
     Str,
+}
+enum FastCellBody<'xml> {
+    Empty,
+    Generic,
+    SharedFollower(&'xml str),
+    SimpleValue(&'xml str),
 }
 struct WorksheetParser<'styles> {
     cell_count: usize,
@@ -545,17 +551,31 @@ impl WorksheetParser<'_> {
                 let (type_tx, after_type) = optional_attr(after_style, " t=\"")?;
                 if let Some(after_sc) = after_type.strip_prefix("/>") {
                     let advance = rest.len().strict_sub(after_sc.len());
-                    return Some((ref_tx, style_tx, type_tx, "", true, advance));
+                    return Some((
+                        ref_tx,
+                        style_tx,
+                        type_tx,
+                        "",
+                        true,
+                        FastCellBody::Empty,
+                        advance,
+                    ));
                 }
                 let after_open = after_type.strip_prefix('>')?;
                 let follower = shared_formula_prefix(after_open);
                 let tail = follower.map_or(after_open, |(_, suffix)| suffix);
-                let close = if let Some(value) = tail.strip_prefix("<v>") {
-                    value.get(value.find('<')?..)?.strip_prefix("</v>")?
-                } else if follower.is_some() {
-                    tail.strip_prefix("<v/>")?
+                let (close, kind) = if let Some(value) = tail.strip_prefix("<v>") {
+                    let (text, suffix) = value.split_once('<')?;
+                    (
+                        suffix.strip_prefix("/v>")?,
+                        follower.map_or(FastCellBody::SimpleValue(text), |(si, _)| {
+                            FastCellBody::SharedFollower(si)
+                        }),
+                    )
+                } else if let Some((si, _)) = follower {
+                    (tail.strip_prefix("<v/>")?, FastCellBody::SharedFollower(si))
                 } else {
-                    tail
+                    (tail, FastCellBody::Empty)
                 };
                 let remaining = close.strip_prefix("</c>")?;
                 let fast_body = after_open.get(..after_open.len().strict_sub(close.len()))?;
@@ -565,39 +585,48 @@ impl WorksheetParser<'_> {
                     type_tx,
                     fast_body,
                     false,
+                    kind,
                     rest.len().strict_sub(remaining.len()),
                 ))
             })();
-            let (ref_val, style_val, type_val, body, self_closing) =
-                if let Some((ref_tx, style_tx, type_tx, fast_body, fast_sc, advance)) = fast {
-                    sc.skip_to(sc.cursor().strict_add(advance));
-                    (
-                        Some(Cow::Borrowed(ref_tx)),
-                        style_tx.map(Cow::Borrowed),
-                        type_tx.map(Cow::Borrowed),
-                        fast_body,
-                        fast_sc,
-                    )
-                } else {
-                    let Some(cell) =
-                        sc.next_direct_element_named_until("c", row_name, 2, "worksheet row")?
-                    else {
-                        break;
-                    };
-                    let (body, info) = (cell.body, cell.opening);
-                    let (mut ref_val, mut style_val, mut type_val) = (None, None, None);
-                    let mut attributes = XmlAttrScanner::from_tag(&info);
-                    while let Some((name, value)) = attributes.next()? {
-                        let slot = match name {
-                            "r" => &mut ref_val,
-                            "s" => &mut style_val,
-                            "t" => &mut type_val,
-                            _ => bail_fmt!("cell 알 수 없는 {name} 속성"),
-                        };
-                        ensure_fmt!(slot.replace(value).is_none(), "cell {name} 속성 중복");
-                    }
-                    (ref_val, style_val, type_val, body, info.self_closing)
+            let (ref_val, style_val, type_val, body, self_closing, kind) = if let Some((
+                ref_tx,
+                style_tx,
+                type_tx,
+                fast_body,
+                fast_sc,
+                kind,
+                advance,
+            )) = fast
+            {
+                sc.skip_to(sc.cursor().strict_add(advance));
+                (
+                    Some(Cow::Borrowed(ref_tx)),
+                    style_tx.map(Cow::Borrowed),
+                    type_tx.map(Cow::Borrowed),
+                    fast_body,
+                    fast_sc,
+                    kind,
+                )
+            } else {
+                let Some(cell) =
+                    sc.next_direct_element_named_until("c", row_name, 2, "worksheet row")?
+                else {
+                    break;
                 };
+                let (body, info) = (cell.body, cell.opening);
+                let mut attrs = [None, None, None];
+                XmlAttrScanner::parse_into(&info, &["r", "s", "t"], &mut attrs, "cell")?;
+                let [ref_val, style_val, type_val] = attrs;
+                (
+                    ref_val,
+                    style_val,
+                    type_val,
+                    body,
+                    info.self_closing,
+                    FastCellBody::Generic,
+                )
+            };
             let ref_tx = ref_val
                 .as_deref()
                 .ok_or_else(|| fmt_err!("cell ref 없음: row={row_num}"))?;
@@ -632,7 +661,12 @@ impl WorksheetParser<'_> {
                 ensure(!is_shared, "shared string cell 본문 없음")?;
                 has_attrs.then(String::new)
             } else if is_shared {
-                let val_body = if let Some(simple) = simple_v(body) {
+                let val_body = if let Some(simple) = match kind {
+                    FastCellBody::SimpleValue(text) => Some(text),
+                    FastCellBody::Empty
+                    | FastCellBody::SharedFollower(_)
+                    | FastCellBody::Generic => simple_v(body),
+                } {
                     simple
                 } else {
                     let mut v_sc = XmlScanner::new(body);
@@ -664,6 +698,7 @@ impl WorksheetParser<'_> {
                 self.retain_cell(
                     row_num,
                     row,
+                    kind,
                     Cell {
                         col,
                         inner_xml,
@@ -676,126 +711,139 @@ impl WorksheetParser<'_> {
         }
         Ok(())
     }
-    fn retain_cell(&mut self, row_num: u32, row: &mut Row, mut cell: Cell) -> Result<()> {
+    fn retain_cell(
+        &mut self,
+        row_num: u32,
+        row: &mut Row,
+        kind: FastCellBody<'_>,
+        mut cell: Cell,
+    ) -> Result<()> {
         let col = cell.col;
         ensure_fmt!(self.cell_count < MAX_CELLS, "worksheet cell 한도 초과");
-        if !cell.inner_xml.is_empty() && simple_v(&cell.inner_xml).is_none() {
-            if let Some(si_tx) = simple_shared_follower(&cell.inner_xml) {
-                let si = parse_u32(si_tx, "shared formula si")?;
-                self.track_follower(si, col, row_num)?;
-                row.cells.push(cell);
-                self.cell_count = self.cell_count.strict_add(1);
-                return Ok(());
+        let parsed = match kind {
+            FastCellBody::Generic
+                if cell.inner_xml.is_empty() || simple_v(&cell.inner_xml).is_some() =>
+            {
+                FastCellBody::Empty
             }
-            let inner = cell.inner_xml.as_str();
-            let mut f_sc = XmlScanner::new(inner);
-            let (mut formula_el, mut has_cache) = (None, false);
-            while let Some(child) = f_sc.next_direct_element("worksheet cell")? {
-                if child.opening.raw.contains("xmlns") {
-                    let mut attrs = XmlAttrScanner::from_tag(&child.opening);
-                    while let Some((nm, _)) = attrs.next()? {
-                        ensure_fmt!(
-                            nm != "xmlns" && !nm.starts_with("xmlns:"),
-                            "cell namespace 재정의 미지원"
-                        );
-                    }
-                }
-                ensure_fmt!(
-                    !child.body.contains('<'),
-                    "cell 자식 중첩 요소: row={row_num}, col={col}"
-                );
-                match child.opening.name {
-                    "f" if formula_el.is_none() && !has_cache => formula_el = Some(child),
-                    "v" if !has_cache => has_cache = true,
-                    _ => bail_fmt!("cell 자식 오류: row={row_num}, col={col}"),
-                }
+            FastCellBody::Generic => simple_shared_follower(&cell.inner_xml)
+                .map_or(FastCellBody::Generic, FastCellBody::SharedFollower),
+            other @ (FastCellBody::SimpleValue(_)
+            | FastCellBody::Empty
+            | FastCellBody::SharedFollower(_)) => other,
+        };
+        match parsed {
+            FastCellBody::SharedFollower(si_tx) => {
+                self.track_follower(parse_u32(si_tx, "shared formula si")?, col, row_num)?;
             }
-            if let Some(formula) = formula_el {
-                let decoded = decode_xml_entities(formula.body)?;
-                let (mut aca, mut fref, mut fsi, mut ftype) = (None, None, None, None);
-                let mut attributes = XmlAttrScanner::from_tag(&formula.opening);
-                while let Some((name, value)) = attributes.next()? {
-                    let slot = match name {
-                        "aca" => &mut aca,
-                        "ref" => &mut fref,
-                        "si" => &mut fsi,
-                        "t" => &mut ftype,
-                        _ => bail_fmt!("formula 알 수 없는 {name} 속성"),
-                    };
-                    ensure_fmt!(slot.replace(value).is_none(), "formula {name} 속성 중복");
-                }
-                let shared = ftype.as_deref() == Some("shared");
-                ensure_fmt!(
-                    shared
-                        || (ftype.is_none()
-                            && fref.is_none()
-                            && fsi.is_none()
-                            && aca.as_deref().is_none_or(|val| val == "false")),
-                    "formula 미지원 속성: row={row_num}, col={col}"
-                );
-                ensure_fmt!(has_cache, "formula cache 없음: row={row_num}, col={col}");
-                if shared {
-                    ensure(aca.is_none(), "shared formula 미지원 속성")?;
-                    let si = parse_u32(
-                        fsi.as_deref().ok_or("shared formula si 없음")?,
-                        "shared formula si",
-                    )?;
-                    let range = fref
-                        .as_deref()
-                        .map(|text| -> Result<((u32, u32), (u32, u32))> {
-                            let (lhs, rhs) = text.split_once(':').unwrap_or((text, text));
-                            let unlocked = |src| {
-                                parse_ref(src)
-                                    .filter(|&(_, _, free)| free)
-                                    .map(|(rc, rr, _)| (rc, rr))
-                                    .ok_or("shared formula ref 형식 오류")
-                            };
-                            Ok((unlocked(lhs)?, unlocked(rhs)?))
-                        })
-                        .transpose()?;
-                    if decoded.is_empty() {
-                        ensure(range.is_none(), "shared formula follower에 ref 범위 있음")?;
-                        self.track_follower(si, col, row_num)?;
-                    } else {
-                        let index = si as usize;
-                        let (start, end) = range.ok_or("shared formula anchor ref 없음")?;
-                        ensure_fmt!(
-                            start == (col, row_num) && start.0 == end.0 && start.1 <= end.1,
-                            "shared formula ref 범위 오류"
-                        );
-                        ensure_fmt!(
-                            index >= self.dense_formula_heads.len()
-                                && !self.sparse_formula_heads.contains_key(&si),
-                            "shared formula si 중복: {si}"
-                        );
-                        let head = SharedFormulaHead {
-                            anchor_col: col,
-                            anchor_row: row_num,
-                            last_row: end.1,
-                            seen: 1,
-                        };
-                        if index == self.dense_formula_heads.len()
-                            && self.sparse_formula_heads.is_empty()
-                        {
-                            push_vec(
-                                &mut self.dense_formula_heads,
-                                head,
-                                1,
-                                "shared formula anchor",
-                            )?;
-                        } else {
-                            reserve(
-                                self.sparse_formula_heads.try_reserve(1),
-                                "shared formula anchor",
-                            )?;
-                            self.sparse_formula_heads.insert(si, head);
+            FastCellBody::Empty | FastCellBody::SimpleValue(_) => {}
+            FastCellBody::Generic => {
+                let inner = cell.inner_xml.as_str();
+                let mut f_sc = XmlScanner::new(inner);
+                let (mut formula_el, mut has_cache) = (None, false);
+                while let Some(child) = f_sc.next_direct_element("worksheet cell")? {
+                    if child.opening.raw.contains("xmlns") {
+                        let mut attrs = XmlAttrScanner::from_tag(&child.opening);
+                        while let Some((nm, _)) = attrs.next()? {
+                            ensure_fmt!(
+                                nm != "xmlns" && !nm.starts_with("xmlns:"),
+                                "cell namespace 재정의 미지원"
+                            );
                         }
                     }
-                } else {
-                    let esc = xml_escape(&decoded, false, "formula escape")?;
-                    if formula.opening.raw != "<f>" || esc.as_ref() != formula.body {
-                        cell.inner_xml =
-                            replace_f_tag(inner, formula.span, "", &esc, "formula XML")?;
+                    ensure_fmt!(
+                        !child.body.contains('<'),
+                        "cell 자식 중첩 요소: row={row_num}, col={col}"
+                    );
+                    match child.opening.name {
+                        "f" if formula_el.is_none() && !has_cache => formula_el = Some(child),
+                        "v" if !has_cache => has_cache = true,
+                        _ => bail_fmt!("cell 자식 오류: row={row_num}, col={col}"),
+                    }
+                }
+                if let Some(formula) = formula_el {
+                    let decoded = decode_xml_entities(formula.body)?;
+                    let mut attrs = [None, None, None, None];
+                    XmlAttrScanner::parse_into(
+                        &formula.opening,
+                        &["aca", "ref", "si", "t"],
+                        &mut attrs,
+                        "formula",
+                    )?;
+                    let [aca, fref, fsi, ftype] = attrs;
+                    let shared = ftype.as_deref() == Some("shared");
+                    ensure_fmt!(
+                        shared
+                            || (ftype.is_none()
+                                && fref.is_none()
+                                && fsi.is_none()
+                                && aca.as_deref().is_none_or(|val| val == "false")),
+                        "formula 미지원 속성: row={row_num}, col={col}"
+                    );
+                    ensure_fmt!(has_cache, "formula cache 없음: row={row_num}, col={col}");
+                    if shared {
+                        ensure(aca.is_none(), "shared formula 미지원 속성")?;
+                        let si = parse_u32(
+                            fsi.as_deref().ok_or("shared formula si 없음")?,
+                            "shared formula si",
+                        )?;
+                        let range = fref
+                            .as_deref()
+                            .map(|text| -> Result<((u32, u32), (u32, u32))> {
+                                let (lhs, rhs) = text.split_once(':').unwrap_or((text, text));
+                                let unlocked = |src| {
+                                    parse_ref(src)
+                                        .filter(|&(_, _, free)| free)
+                                        .map(|(rc, rr, _)| (rc, rr))
+                                        .ok_or("shared formula ref 형식 오류")
+                                };
+                                Ok((unlocked(lhs)?, unlocked(rhs)?))
+                            })
+                            .transpose()?;
+                        if decoded.is_empty() {
+                            ensure(range.is_none(), "shared formula follower에 ref 범위 있음")?;
+                            self.track_follower(si, col, row_num)?;
+                        } else {
+                            let index = si as usize;
+                            let (start, end) = range.ok_or("shared formula anchor ref 없음")?;
+                            ensure_fmt!(
+                                start == (col, row_num) && start.0 == end.0 && start.1 <= end.1,
+                                "shared formula ref 범위 오류"
+                            );
+                            ensure_fmt!(
+                                index >= self.dense_formula_heads.len()
+                                    && !self.sparse_formula_heads.contains_key(&si),
+                                "shared formula si 중복: {si}"
+                            );
+                            let head = SharedFormulaHead {
+                                anchor_col: col,
+                                anchor_row: row_num,
+                                last_row: end.1,
+                                seen: 1,
+                            };
+                            if index == self.dense_formula_heads.len()
+                                && self.sparse_formula_heads.is_empty()
+                            {
+                                push_vec(
+                                    &mut self.dense_formula_heads,
+                                    head,
+                                    1,
+                                    "shared formula anchor",
+                                )?;
+                            } else {
+                                reserve(
+                                    self.sparse_formula_heads.try_reserve(1),
+                                    "shared formula anchor",
+                                )?;
+                                self.sparse_formula_heads.insert(si, head);
+                            }
+                        }
+                    } else {
+                        let esc = xml_escape(&decoded, false, "formula escape")?;
+                        if formula.opening.raw != "<f>" || esc.as_ref() != formula.body {
+                            cell.inner_xml =
+                                replace_f_tag(inner, formula.span, "", &esc, "formula XML")?;
+                        }
                     }
                 }
             }
@@ -1015,17 +1063,9 @@ impl Worksheet {
     fn cell_at(&self, col: u32, row: u32) -> Option<&Cell> {
         row_index(row).and_then(|idx| self.rows.get(idx))?.cell(col)
     }
-    pub(crate) fn clear_cells_in_rows_through_col(
-        &mut self,
-        start_row: u32,
-        last_row: u32,
-        max_col: u32,
-    ) {
-        let (start, end) = (
-            row_index(start_row).unwrap_or(0),
-            (last_row as usize).min(self.rows.len()),
-        );
-        for row_obj in self.rows.get_mut(start..end).unwrap_or(&mut []) {
+    pub(crate) fn clear_cells_in_rows_through_col(&mut self, start_row: u32, max_col: u32) {
+        let start = row_index(start_row).unwrap_or(0);
+        for row_obj in self.rows.iter_mut().skip(start) {
             for cell in row_obj
                 .cells
                 .iter_mut()
@@ -1157,43 +1197,44 @@ impl Worksheet {
                 let is_follow = row_num >= layout.data_start_row
                     && cell.inner_xml.starts_with("<f t=\"shared\"")
                     && cell.inner_xml.find('>').is_some_and(|gt| {
-                        gt > 0 && cell.inner_xml.as_bytes().get(gt.strict_sub(1)) == Some(&b'/')
+                        cell.inner_xml.as_bytes().get(gt.strict_sub(1)) == Some(&b'/')
                     });
                 let content = (!is_follow)
                     .then(|| XmlScanner::new(&cell.inner_xml).next_direct_element("worksheet cell"))
                     .transpose()?
                     .flatten();
-                let formula_tx = if is_follow {
-                    Some("")
-                } else {
-                    content
-                        .as_ref()
-                        .filter(|el| el.opening.name == "f")
-                        .map(|el| el.body)
-                };
-                if let Some(raw_f) = formula_tx {
-                    let formula = decode_xml_entities(raw_f)?;
-                    ensure_fmt!(
-                        !formula.contains("#REF!"),
-                        "#REF! 수식: {name}!row={row_num}, col={col}"
-                    );
-                    let fixed = (row_num < layout.data_start_row)
-                        .then(|| {
-                            layout
-                                .fixed_formulas
-                                .iter()
-                                .find(|&&(fc, fr, _)| (col, row_num) == (fc, fr))
-                        })
-                        .flatten();
-                    if let Some(&(_, _, exp)) = fixed {
-                        ensure_fmt!(formula.as_ref() == exp, "{name} 고정 formula 불일치");
-                        fixed_count = fixed_count.strict_add(1);
+                let formula_tx = content
+                    .as_ref()
+                    .filter(|el| el.opening.name == "f")
+                    .map(|el| el.body);
+                let has_formula = is_follow || formula_tx.is_some();
+                if has_formula {
+                    let mut fixed = false;
+                    if let Some(raw_f) = formula_tx {
+                        let formula = decode_xml_entities(raw_f)?;
+                        ensure_fmt!(
+                            !formula.contains("#REF!"),
+                            "#REF! 수식: {name}!row={row_num}, col={col}"
+                        );
+                        let expected = (row_num < layout.data_start_row)
+                            .then(|| {
+                                layout
+                                    .fixed_formulas
+                                    .iter()
+                                    .find(|&&(fc, fr, _)| (col, row_num) == (fc, fr))
+                            })
+                            .flatten();
+                        if let Some(&(_, _, exp)) = expected {
+                            fixed = true;
+                            ensure_fmt!(formula.as_ref() == exp, "{name} 고정 formula 불일치");
+                            fixed_count = fixed_count.strict_add(1);
+                        }
                     }
                     let data = row_num >= layout.data_start_row
                         && ((col <= last_col && req_mask & 1_u32.strict_shl(col) != 0)
                             || layout.optional_zero_col == Some(col));
                     ensure_fmt!(
-                        fixed.is_some() || data,
+                        fixed || data,
                         "{name} 고정 위치 밖 formula: row={row_num}, col={col}"
                     );
                     if data {
@@ -1205,7 +1246,7 @@ impl Worksheet {
                         }
                     }
                 }
-                let has_payload = formula_tx.is_some()
+                let has_payload = has_formula
                     || content
                         .map(|el| {
                             Ok::<_, AppError>(!decode_xml_entities(el.body)?.trim().is_empty())
@@ -1659,7 +1700,7 @@ pub(crate) fn format_excel_ratio_into(out: &mut String, numerator: i128, denomin
                 return;
             }
         }
-        out.parse::<f64>().unwrap_or_else(|_| process::abort())
+        or_abort(out.parse::<f64>().ok())
     };
     out.clear();
     append_fmt(out, format_args!("{value:.16e}"));
@@ -1874,7 +1915,7 @@ const fn row_index(row: u32) -> Option<usize> {
     (row as usize).checked_sub(1)
 }
 fn row_u32(len: usize) -> u32 {
-    u32::try_from(len).unwrap_or_else(|_| process::abort())
+    or_abort(u32::try_from(len).ok())
 }
 fn scan_quoted_ascii(text: &str) -> Option<(&str, &str)> {
     let bytes = text.as_bytes();

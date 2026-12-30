@@ -102,14 +102,12 @@ impl<'xml> XmlScanner<'xml> {
                 .find('>')
                 .map(|off| tag_start.strict_add(2).strict_add(off));
         }
-        if matches!(next, b'!' | b'?') {
-            return if self.xml.get(tag_start..)?.starts_with("<!--") {
-                find_markup_end(self.xml, tag_start, 4, "-->")
-            } else if next == b'?' {
-                find_markup_end(self.xml, tag_start, 2, "?>")
-            } else {
-                None
-            };
+        if next == b'?' {
+            return find_markup_end(self.xml, tag_start, 2, "?>");
+        }
+        if next == b'!' {
+            self.xml.get(tag_start..)?.strip_prefix("<!--")?;
+            return find_markup_end(self.xml, tag_start, 4, "-->");
         }
         let mut cur = tag_start.strict_add(1);
         loop {
@@ -242,10 +240,13 @@ impl<'xml> XmlScanner<'xml> {
                 b'?' | b'!' => continue,
                 _ => true,
             };
-            if bytes.get(name_start).is_some_and(|&ch| is_xml_ws(ch)) {
-                return None;
+            let mut name_end = name_start;
+            while bytes
+                .get(name_end)
+                .is_some_and(|&ch| !is_xml_ws(ch) && !matches!(ch, b'/' | b'>'))
+            {
+                name_end = name_end.strict_add(1);
             }
-            let name_end = tag_name_end(bytes, name_start);
             let name = self.xml.get(name_start..name_end)?;
             if name.is_empty()
                 || (!is_start
@@ -290,17 +291,6 @@ impl<'tag> XmlAttrScanner<'tag> {
             tag: tag.raw,
         }
     }
-    pub(super) fn new(tag: &'tag str) -> Result<Self> {
-        let bytes = tag.as_bytes();
-        let start = tag
-            .find('<')
-            .ok_or("XML 태그 시작 문자 없음")?
-            .strict_add(1);
-        Ok(Self {
-            cursor: tag_name_end(bytes, start),
-            tag,
-        })
-    }
     #[inline]
     pub(super) fn next(&mut self) -> Result<Option<(&'tag str, Cow<'tag, str>)>> {
         let bytes = self.tag.as_bytes();
@@ -341,13 +331,13 @@ impl<'tag> XmlAttrScanner<'tag> {
         )))
     }
     #[inline]
-    pub(super) fn parse_into(
-        tag: &'tag str,
-        names: &[&str],
-        values: &mut [Option<Cow<'tag, str>>],
+    pub(super) fn parse_into<const N: usize>(
+        tag: &XmlTag<'tag>,
+        names: &[&str; N],
+        values: &mut [Option<Cow<'tag, str>>; N],
         ctx: &str,
     ) -> Result<()> {
-        let mut attrs = Self::new(tag)?;
+        let mut attrs = Self::from_tag(tag);
         while let Some((name, val)) = attrs.next()? {
             let Some((_, slot)) = names
                 .iter()
@@ -378,15 +368,6 @@ pub(super) fn parse_bool_attr(value: &str) -> Option<bool> {
         "1" | "true" => Some(true),
         _ => None,
     }
-}
-fn tag_name_end(bytes: &[u8], mut cur: usize) -> usize {
-    while bytes
-        .get(cur)
-        .is_some_and(|&ch| !is_xml_ws(ch) && !matches!(ch, b'/' | b'>'))
-    {
-        cur = cur.strict_add(1);
-    }
-    cur
 }
 #[inline]
 pub(super) fn decode_xml_entities(text: &str) -> Result<Cow<'_, str>> {
@@ -429,12 +410,12 @@ pub(super) fn decode_xml_entities(text: &str) -> Result<Cow<'_, str>> {
             .split_once(';')
             .ok_or("XML entity 종료 세미콜론 없음")?;
         ensure(!entity.is_empty(), "XML entity 이름 비어 있음")?;
-        let decoded = match entity {
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "amp" => Some('&'),
+        let ch = match entity {
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            "amp" => '&',
             _ => {
                 let body = entity
                     .strip_prefix('#')
@@ -463,16 +444,16 @@ pub(super) fn decode_xml_entities(text: &str) -> Result<Cow<'_, str>> {
                         err_src(parse_msg, src)
                     }
                 })?;
-                char::from_u32(val)
+                let scalar = char::from_u32(val)
+                    .ok_or_else(|| fmt_err!("XML numeric entity 잘못된 Unicode: &{entity};"))?;
+                ensure_fmt!(
+                    (scalar >= ' ' && !matches!(scalar, '\u{fffe}' | '\u{ffff}'))
+                        || matches!(scalar, '\t' | '\n' | '\r'),
+                    "XML numeric entity 범위 오류: &{entity};"
+                );
+                scalar
             }
         };
-        let ch =
-            decoded.ok_or_else(|| fmt_err!("XML numeric entity 잘못된 Unicode: &{entity};"))?;
-        ensure_fmt!(
-            (ch >= ' ' && !matches!(ch, '\u{fffe}' | '\u{ffff}'))
-                || matches!(ch, '\t' | '\n' | '\r'),
-            "XML numeric entity 범위 오류: &{entity};"
-        );
         let buf = match out.as_mut() {
             Some(existing) => existing,
             None => out.insert(str_cap(text.len(), "XML entity decode")?),
