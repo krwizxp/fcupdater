@@ -311,15 +311,8 @@ impl ZipEntry<'_> {
     fn data(
         &self,
         bytes: &mut Vec<u8>,
-        expected_local_offset: usize,
         retain_raw: bool,
     ) -> Result<(Vec<u8>, Option<RawZipEntry>, usize)> {
-        let local_offset = self.local_header_offset as usize;
-        ensure_fmt!(
-            local_offset == expected_local_offset,
-            "ZIP local record 순서 오류: {}",
-            self.name
-        );
         let expected_len = self.uncompressed_size as usize;
         let (hdr, after_hdr) =
             split_header_at::<LFH_LEN>(bytes, 0, BAD_LOCAL_MSG).map_err(|mut src| {
@@ -427,13 +420,7 @@ impl ZipEntry<'_> {
         if output_crc != self.crc32 {
             return Err(mismatch("ZIP CRC 불일치"));
         }
-        Ok((
-            output,
-            raw,
-            local_offset
-                .checked_add(local_end)
-                .ok_or("ZIP local record 절대 끝 계산 실패")?,
-        ))
+        Ok((output, raw, local_end))
     }
 }
 impl<'bytes> ZipCentralDirectory<'bytes> {
@@ -624,6 +611,11 @@ impl ZipPkg<'_> {
         let mut iter = entries.iter_mut().filter_map(Option::take).peekable();
         while let Some((entry, part_idx)) = iter.next() {
             let local_off = entry.local_header_offset as usize;
+            ensure_fmt!(
+                local_off == exp_local_off,
+                "ZIP local record 순서 오류: {}",
+                entry.name
+            );
             let next_off = iter
                 .peek()
                 .map_or(cd_offset, |item| item.0.local_header_offset as usize);
@@ -633,13 +625,15 @@ impl ZipPkg<'_> {
             read_archive_range(
                 &mut archive_file,
                 archive_path,
-                (exp_local_off == 0 || exp_local_off != local_off).then_some(local_off),
+                (exp_local_off == 0).then_some(0),
                 rec_len,
                 &mut rec_bytes,
             )?;
             archive_crc = crc32_update(archive_crc, &rec_bytes);
-            let (bytes, raw, local_end) = entry.data(&mut rec_bytes, exp_local_off, retain_raw)?;
-            exp_local_off = local_end;
+            let (bytes, raw, local_end) = entry.data(&mut rec_bytes, retain_raw)?;
+            exp_local_off = local_off
+                .checked_add(local_end)
+                .ok_or("ZIP local record 절대 끝 계산 실패")?;
             parts.push(PackagePart {
                 bytes,
                 name: or_abort(XLSX_PARTS.get(part_idx)).0,

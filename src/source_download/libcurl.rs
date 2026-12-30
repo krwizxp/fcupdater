@@ -158,9 +158,11 @@ impl Client {
                 ] {
                     curl_setopt!(handle, opt, ptr)?;
                 }
-                let (write_cb, header_cb): (CurlCb, CurlCb) = (write_callback, write_callback);
-                curl_setopt!(handle, 20_011, write_cb)?;
-                curl_setopt!(handle, 20_079, header_cb)?;
+                let callbacks: [(CurlOption, CurlCb); 2] =
+                    [(20_011, write_callback), (20_079, write_callback)];
+                for (option, callback) in callbacks {
+                    curl_setopt!(handle, option, callback)?;
+                }
                 for (opt, val) in [
                     (156, 30_000_i64),
                     (155, 60_000_i64),
@@ -287,7 +289,7 @@ impl CurlHeaderCapture {
         }
         if let Some(block) = self.current_block.as_mut()
             && block.error.is_none()
-            && let Some((raw_name, value)) = line.trim_ascii().split_once(|&ch| ch == b':')
+            && let Some((raw_name, value)) = line.split_once(|&ch| ch == b':')
         {
             let name = raw_name.trim_ascii();
             let is_cl = name.eq_ignore_ascii_case(b"Content-Length");

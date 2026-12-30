@@ -10,10 +10,7 @@ use crate::{
             format_excel_ratio_into, is_shared_formula_follower, parse_decimal_scaled,
         },
     },
-    region::{
-        TARGET_REGION_COUNT, TargetRegion, TargetRegionPolicy, increment_target_region_count,
-        target_region,
-    },
+    region::{TARGET_REGION_COUNT, TargetRegion, increment_target_region_count, target_region},
 };
 use alloc::borrow::Cow;
 use core::{
@@ -21,10 +18,7 @@ use core::{
     fmt::{Arguments, NumBuffer},
     mem,
 };
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    process,
-};
+use std::collections::{HashMap, hash_map::Entry};
 pub(super) const HEADER_ROW: u32 = 14;
 pub(super) const DATA_START: u32 = 15;
 pub(super) const COL_SORT: u32 = 23;
@@ -405,10 +399,11 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
         let mut region_rates = [None; TARGET_REGION_COUNT];
         for row in 4..=13 {
             let disp = self.ws.try_get_display_at(3, row, self.shared_strings)?;
-            if let Some(target) = TargetRegion::from_label(&disp)
-                && target.value(&region_rates).is_none()
-            {
-                *target.value_mut(&mut region_rates) = Some(read_dec(4, row)?);
+            if let Some(target) = TargetRegion::from_label(&disp) {
+                let slot = target.value_mut(&mut region_rates);
+                if slot.is_none() {
+                    *slot = Some(read_dec(4, row)?);
+                }
             }
         }
         let total_qty = quantities
@@ -487,9 +482,7 @@ impl<'strings> RankSortRefresher<'_, 'strings> {
                     .take(if gap { SF_GAP_GROUP } else { SF_GROUP } as usize)
                     .take_while(|cand| !cand.smart_discount_excluded)
                     .count();
-                let last = row.strict_add(
-                    u32::try_from(run.strict_sub(1)).unwrap_or_else(|_| process::abort()),
-                );
+                let last = row.strict_add(or_abort(u32::try_from(run.strict_sub(1)).ok()));
                 (seen_gap, prev_row, grp_end) = (
                     gap,
                     Some(last),
@@ -537,12 +530,7 @@ impl<'source> MasterSheetUpdater<'source> {
             if region.is_empty() && name.is_empty() && address.is_empty() {
                 continue;
             }
-            let existing_reg = target_region(
-                &region,
-                &address,
-                &mut scratch,
-                TargetRegionPolicy::Flexible,
-            )?;
+            let existing_reg = target_region::<false>(&region, &address, &mut scratch)?;
             if let Some(target) = existing_reg {
                 increment_target_region_count(&mut existing_counts, target);
             }

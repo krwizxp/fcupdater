@@ -13,7 +13,7 @@ use core::{
     mem,
     range::Range,
 };
-use std::{io::Write as IoWrite, process, sync::LazyLock};
+use std::{io::Write as IoWrite, sync::LazyLock};
 macro_rules! matching_prefix_16 {
     ($left:expr, $right:expr) => {{
         // SAFETY: The caller keeps both complete 16-byte ranges inside the input slice.
@@ -61,19 +61,19 @@ const LEN_SYM_TABLE: [u16; 256] = {
     }
     table
 };
-static FIXED_DECODE_TREES: LazyLock<(DecodeHuffman, Option<DecodeHuffman>)> = LazyLock::new(|| {
+static FIXED_DECODE_TREES: LazyLock<(DecodeHuffman, DecodeHuffman)> = LazyLock::new(|| {
     let lit_lens: [u8; FIX_LIT] = from_fn(|sym| match sym {
         144..=255 => 9,
         256..=279 => 7,
         _ => 8,
     });
-    let lit = or_abort(
-        DecodeHuffman::from_lengths(&lit_lens, false).unwrap_or_else(|_| process::abort()),
-    );
+    let lit = or_abort(DecodeHuffman::from_lengths(&lit_lens, false).ok().flatten());
     let dist = or_abort(
-        DecodeHuffman::from_lengths(&[5_u8; FIX_DIST], false).unwrap_or_else(|_| process::abort()),
+        DecodeHuffman::from_lengths(&[5_u8; FIX_DIST], false)
+            .ok()
+            .flatten(),
     );
-    (lit, Some(dist))
+    (lit, dist)
 });
 struct BitReader<'bytes> {
     bit_buffer: u64,
@@ -344,10 +344,8 @@ impl Inflater<'_> {
             let final_block = state.reader.read_bits(1)? != 0;
             match state.reader.read_bits(2)? {
                 0 => state.inflate_stored_block()?,
-                1 => state.inflate_compressed_block(
-                    &FIXED_DECODE_TREES.0,
-                    FIXED_DECODE_TREES.1.as_ref(),
-                )?,
+                1 => state
+                    .inflate_compressed_block(&FIXED_DECODE_TREES.0, Some(&FIXED_DECODE_TREES.1))?,
                 2 => {
                     let (lit, dist) = state.dynamic_trees()?;
                     state.inflate_compressed_block(&lit, dist.as_ref())?;
@@ -661,8 +659,7 @@ impl DynamicDeflatePlan {
             )?;
         }
         for &(sym, extra, bits) in &self.code_length_tokens {
-            write_huffman_with_extra(&self.code_huffman, writer, u16::from(sym), 0, 0)?;
-            writer.write_bits(u32::from(extra), bits)?;
+            write_huffman_with_extra(&self.code_huffman, writer, u16::from(sym), extra, bits)?;
         }
         write_deflate_tokens(
             tokens,
