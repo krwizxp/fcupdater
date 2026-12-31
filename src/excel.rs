@@ -35,16 +35,15 @@ macro_rules! xp {
         )
     };
 }
-pub(super) const SPREADSHEETML_NAMESPACE: &str =
-    "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const SPREADSHEETML_NAMESPACE: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 pub(super) const CFB_SIG: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-pub(super) const CHANGE_LOG_SHEET_NAME: &str = "변경내역";
-pub(super) const CHANGE_LOG_SHEET_PATH: &str = "xl/worksheets/sheet2.xml";
-pub(super) const MASTER_SHEET_NAME: &str = "유류비";
-pub(super) const MASTER_SHEET_PATH: &str = "xl/worksheets/sheet1.xml";
-pub(super) const CALC_CHAIN_PATH: &str = "xl/calcChain.xml";
-pub(super) const FILTER_DATABASE_REF_PREFIX: &str = "유류비!$A$14:$W$";
-pub(super) const MAX_XLSX_PART_BYTES: usize = 64 * 1024 * 1024;
+const CHANGE_LOG_SHEET_NAME: &str = "변경내역";
+const CHANGE_LOG_SHEET_PATH: &str = "xl/worksheets/sheet2.xml";
+const MASTER_SHEET_NAME: &str = "유류비";
+const MASTER_SHEET_PATH: &str = "xl/worksheets/sheet1.xml";
+const CALC_CHAIN_PATH: &str = "xl/calcChain.xml";
+const FILTER_DATABASE_REF_PREFIX: &str = "유류비!$A$14:$W$";
+const MAX_XLSX_PART_BYTES: usize = 64 * 1024 * 1024;
 const XLSX_PARTS: [(&str, PartRole, Option<&str>); 16] = [
     xp!("[Content_Types].xml", Required),
     xp!("_rels/.rels", Required),

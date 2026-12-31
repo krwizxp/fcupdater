@@ -154,7 +154,7 @@ impl SourceReader {
         mini_last: Option<u32>,
     ) -> Result<Cow<'source, [u8]>> {
         let (dir_stream, dir_last) =
-            read_fat_chain(&self.0, fat, hdr.first_dir, None, "CFB 디렉터리")?;
+            read_fat_chain::<true>(&self.0, fat, hdr.first_dir, None, "CFB 디렉터리")?;
         ensure(dir_last != mini_last, "CFB 디렉터리와 Mini FAT sector 겹침")?;
         let (chunks, &[]) = dir_stream.as_ref().as_chunks::<128>() else {
             bail!("CFB 디렉터리 stream 길이 오류");
@@ -209,7 +209,7 @@ impl SourceReader {
             "예상하지 않은 mini stream: Workbook",
         )?;
         let (workbook, last_sector) =
-            read_fat_chain(&self.0, fat, start_sector, Some(stream_size), "Workbook")?;
+            read_fat_chain::<true>(&self.0, fat, start_sector, Some(stream_size), "Workbook")?;
         ensure(
             !(last_sector.is_some() && (last_sector == dir_last || last_sector == mini_last)),
             "CFB Workbook과 메타데이터 sector 겹침",
@@ -264,7 +264,7 @@ impl SourceReader {
             );
             None
         } else {
-            read_fat_chain(
+            read_fat_chain::<false>(
                 &self.0,
                 &fat,
                 hdr.first_mini_fat,
@@ -466,14 +466,12 @@ impl<'workbook> BiffWorkbookReader<'workbook> {
             pos: 0,
             workbook_stream: self.0,
         };
+        let (bof_id, bof_data) = recs.next()?.ok_or("xls BIFF globals EOF 없음")?;
+        validate_biff_bof(bof_id, bof_data, 0x0005, "workbook globals")?;
         loop {
-            let first = recs.pos == 0;
             let Some((id, data)) = recs.next()? else {
                 bail!("xls BIFF globals EOF 없음");
             };
-            if first {
-                validate_biff_bof(id, data, 0x0005, "workbook globals")?;
-            }
             match id {
                 0x0085 => {
                     let off = read_u32_le(data, 0)? as usize;
@@ -639,20 +637,18 @@ impl<'workbook> BiffWorkbookReader<'workbook> {
             })
         };
         let mut cur_row = SourceRow::default();
-        let (mut first, mut sst_count, mut prev_cell) = (true, 0_usize, None);
+        let (mut sst_count, mut prev_cell) = (0_usize, None);
         let mut recs = BiffRecordReader {
             context: "worksheet",
             pos: sheet_offset,
             workbook_stream: self.0,
         };
+        let (bof_id, bof_data) = recs.next()?.ok_or("xls worksheet EOF 없음")?;
+        validate_biff_bof(bof_id, bof_data, 0x0010, "worksheet")?;
         loop {
             let Some((id, data)) = recs.next()? else {
                 bail!("xls worksheet EOF 없음");
             };
-            if first {
-                validate_biff_bof(id, data, 0x0010, "worksheet")?;
-                first = false;
-            }
             match id {
                 0x00FD => {
                     ensure_fmt!(data.len() == 10, "LABELSST 길이 오류: {}", data.len());
@@ -708,7 +704,7 @@ fn next_fat(fat: &[u32], sid: u32) -> Result<u32> {
         .copied()
         .ok_or_else(|| fmt_err!("FAT 인덱스 범위 오류: {sid}"))
 }
-fn read_fat_chain<'data>(
+fn read_fat_chain<'data, const READ: bool>(
     data: &'data [u8],
     fat: &[u32],
     start: u32,
@@ -737,7 +733,7 @@ fn read_fat_chain<'data>(
             is_regular_sect(sid),
             "FAT chain 잘못된 sector: {name} ({sid:#x})"
         );
-        if prev_sid.is_some_and(|prev: u32| sid != prev.strict_add(1)) {
+        if READ && prev_sid.is_some_and(|prev: u32| sid != prev.strict_add(1)) {
             contig = false;
         }
         let next_sid = next_fat(fat, sid)?;
@@ -753,6 +749,9 @@ fn read_fat_chain<'data>(
     }
     if let Some(left) = rem.filter(|&bytes| bytes != 0) {
         bail_fmt!("FAT stream 짧음: {name}, remaining={left}");
+    }
+    if !READ {
+        return Ok((Cow::Borrowed(&[]), prev_sid));
     }
     if contig {
         let beg = sector_offset(start).ok_or("CFB stream 시작 범위 계산 실패")?;

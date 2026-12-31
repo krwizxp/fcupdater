@@ -1,9 +1,10 @@
 use crate::diagnostic::{
     Result as DownloadResult, bail_fmt, ensure, ensure_fmt, err_src as download_error_with_source,
-    fmt_err, or_abort, parse_unsigned_u32, push_vec, reserve, str_cap,
+    fmt_err, or_abort, parse_unsigned_u32, push_vec, reserve, retain_substr, str_cap,
 };
 use crate::excel::CFB_SIG;
-use core::{fmt::NumBuffer, mem, range::Range, time::Duration};
+use alloc::borrow::Cow;
+use core::{fmt::NumBuffer, mem, time::Duration};
 use std::{
     thread::sleep,
     time::{SystemTime, UNIX_EPOCH},
@@ -131,8 +132,7 @@ impl RequestHeaders<'_> {
 }
 impl ResponseHeaders {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn parse_content_length(&mut self, raw_value: &str) -> DownloadResult<()> {
-        let val = raw_value.trim_ascii();
+    fn parse_content_length(&mut self, val: &str) -> DownloadResult<()> {
         (!val.is_empty()).ok_or("HTTP Content-Length 형식 오류")?;
         let mut parsed = 0_usize;
         for byte in val.bytes() {
@@ -146,9 +146,15 @@ impl ResponseHeaders {
         }
         self.set_content_length(parsed)
     }
-    fn push_set_cookie(&mut self, value: &str) -> DownloadResult<()> {
-        let mut owned = str_cap(value.len(), "HTTP Set-Cookie")?;
-        owned.push_str(value);
+    fn push_set_cookie(&mut self, value: Cow<'_, str>) -> DownloadResult<()> {
+        let owned = match value {
+            Cow::Borrowed(text) => {
+                let mut copied = str_cap(text.len(), "HTTP Set-Cookie")?;
+                copied.push_str(text);
+                copied
+            }
+            Cow::Owned(text) => text,
+        };
         push_vec(&mut self.set_cookies, owned, 1, "HTTP Set-Cookie 목록")
     }
     fn set_content_length(&mut self, parsed: usize) -> DownloadResult<()> {
@@ -456,10 +462,6 @@ fn parse_nf_u32(value: &str, context: &'static str) -> DownloadResult<u32> {
         format_args!("{context}: 음이 아닌 10진수 형식이 아닙니다."),
         format_args!("{context} 해석 실패"),
     )
-}
-fn retain_substr(text: &mut String, range: Range<usize>) {
-    text.truncate(range.end);
-    text.replace_range(..range.start, "");
 }
 fn split_head(value: &str, sep: char) -> &str {
     value.split_once(sep).map_or(value, |(head, _)| head)

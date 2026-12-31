@@ -172,12 +172,11 @@ pub(super) fn target_region<const STRICT: bool>(
             (None, None) => Ok(None),
         };
     }
-    let trimmed = region.trim();
-    let (is_dj, reg_match) = match TargetRegion::from_label(trimmed) {
+    let (is_dj, reg_match) = match TargetRegion::from_label(region) {
         Some(TargetRegion::Daejeon) => (true, None),
         Some(target) => (false, Some(target)),
         None => {
-            normalize_address_key_into(trimmed, scratch)?;
+            normalize_address_key_into(region, scratch)?;
             let dj = scratch.as_str() == "대전";
             (
                 dj,

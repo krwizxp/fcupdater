@@ -20,13 +20,11 @@ use crate::temp_entry::{
 };
 use alloc::borrow::Cow;
 use core::{
-    array,
     error::Error,
     fmt::{self, Arguments},
     mem,
     ops::Range,
     result::Result as CoreResult,
-    str,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -579,13 +577,11 @@ impl XlsxContainer {
         let source_identity = source_file.identity;
         let (source_fingerprint, source_parts) =
             ZipPkg(source_file.file, source_xlsx, retain_raw).read()?;
-        let mut parts: PackageParts = array::repeat(None);
+        let mut parts: PackageParts = [const { None }; XLSX_PARTS.len()];
         let mut source_raw: SourceRawParts = [const { None }; XLSX_PARTS.len()];
         for PackagePart { bytes, name, raw } in source_parts {
             let idx = part_index(name);
-            if or_abort(parts.get_mut(idx)).replace(bytes).is_some() {
-                process::abort();
-            }
+            *or_abort(parts.get_mut(idx)) = Some(bytes);
             *or_abort(source_raw.get_mut(idx)) = raw;
         }
         let container = Self {
@@ -708,16 +704,12 @@ impl XlsxContainer {
                 "xl/theme/theme1.xml" => Some(EXCEL_THEME_XML),
                 _ => None,
             };
-            match canon {
-                Some(xml) => {
-                    let bytes = canonical_excel_fragment(xml)?.into_bytes();
-                    if slot.as_deref() != Some(bytes.as_slice()) {
-                        *slot = Some(bytes);
-                        *raw_slot = None;
-                    }
+            if let Some(xml) = canon {
+                let bytes = canonical_excel_fragment(xml)?.into_bytes();
+                if slot.as_deref() != Some(bytes.as_slice()) {
+                    *slot = Some(bytes);
+                    *raw_slot = None;
                 }
-                None if slot.is_none() => process::abort(),
-                None => {}
             }
         }
         Ok(input_styles)
@@ -1046,13 +1038,14 @@ impl XlsxContainer {
                         .iter()
                         .zip(&mut seen_def)
                         .find_map(|(&(cand, val, _), flag)| {
-                            (cand == key && val == ct).then_some(flag)
+                            (cand == key && val == ct).then_some((flag, true))
                         })
                 } else {
                     XLSX_PARTS
                         .iter()
                         .zip(&mut seen_ovr)
-                        .find_map(|(&(cand, _, val), flag)| {
+                        .zip(&self.parts)
+                        .find_map(|((&(cand, _, val), flag), part)| {
                             (key.strip_prefix('/') == Some(cand)
                                 && (val == Some(ct.as_ref())
                                     || (matches!(
@@ -1061,16 +1054,13 @@ impl XlsxContainer {
                                             | "xl/_rels/workbook.xml.rels"
                                             | "xl/worksheets/_rels/sheet1.xml.rels"
                                     ) && ct == REL_CONTENT_TYPE)))
-                                .then_some(flag)
+                                .then_some((flag, part.is_some()))
                         })
                 };
-                let Some(seen) = slot else {
+                let Some((seen, exists)) = slot else {
                     bail_fmt!("[Content_Types].xml 미지원 {local}: {key}");
                 };
-                ensure_fmt!(
-                    is_def || key.strip_prefix('/').is_some_and(|nm| self.has_part(nm)),
-                    "[Content_Types].xml Override 대상 없음: {key}"
-                );
+                ensure_fmt!(exists, "[Content_Types].xml Override 대상 없음: {key}");
                 ensure_fmt!(!mem::replace(seen, true), "[Content_Types].xml 중복: {key}");
                 Ok(())
             },
@@ -1080,9 +1070,10 @@ impl XlsxContainer {
                 || role == PartRole::OptionalInput && self.has_part("docProps/thumbnail.emf");
             ensure_fmt!(!req || present, "[Content_Types].xml 필수 항목 없음: {key}");
         }
-        for (&(part, _, ct), present) in XLSX_PARTS.iter().zip(seen_ovr) {
+        for ((&(part, _, ct), present), stored) in XLSX_PARTS.iter().zip(seen_ovr).zip(&self.parts)
+        {
             ensure_fmt!(
-                ct.is_none() || !self.has_part(part) || present,
+                ct.is_none() || stored.is_none() || present,
                 "[Content_Types].xml 필수 없음: /{part}"
             );
         }
@@ -1101,7 +1092,7 @@ impl XlsxContainer {
         let mut rels = [const { None }; SHEET_RELS.len()];
         validate_relationship_set(rels_xml, "sheet1.xml.rels", &SHEET_RELS, &mut rels, self)?;
         let [drawing] = rels;
-        let rid = drawing.ok_or("drawing Id 없음")?.into_owned();
+        let rid = or_abort(drawing).into_owned();
         validate_empty_xml_root(
             self.text("xl/drawings/drawing1.xml")?,
             "xdr:wsDr",
@@ -1125,10 +1116,7 @@ impl XlsxContainer {
         let mut rel_ids = [const { None }; WB_RELS.len()];
         validate_relationship_set(wb_rels, "workbook.xml.rels", &WB_RELS, &mut rel_ids, self)?;
         let [_, cl_rid, ms_rid, _, _, _] = rel_ids;
-        let sheet_ids = [
-            ms_rid.as_deref().ok_or("유류비 relationship Id 없음")?,
-            cl_rid.as_deref().ok_or("변경내역 relationship Id 없음")?,
-        ];
+        let sheet_ids = [or_abort(ms_rid.as_deref()), or_abort(cl_rid.as_deref())];
         let mut sc = XmlScanner::new(workbook_xml);
         sc.next_start_named("sheets")
             .ok_or("workbook.xml sheets 태그 없음")?;
@@ -1430,7 +1418,7 @@ fn validate_relationship_set<'xml>(
     )?;
     for (&(opt_part, target, _), id) in expected.iter().zip(ids.iter()) {
         ensure_fmt!(
-            opt_part.is_none_or(|part| container.has_part(part)) == id.is_some(),
+            id.is_some() || opt_part.is_some_and(|part| !container.has_part(part)),
             "{context} 필수 관계 구성 오류: {target}"
         );
     }
@@ -1468,20 +1456,14 @@ pub(super) fn validate_spreadsheet_xml_document<'xml>(
                     bail_fmt!("{context} descendant namespace 재정의 미지원");
                 }
             }
-            if expected_root == "worksheet" && tag.local_name == "sheetData" {
+            if let Some(span) = parsed_sheet_data
+                && tag.local_name == "sheetData"
+            {
                 ensure_fmt!(depth == 1 && !sd_seen, "{context} sheetData 위치/개수 오류");
                 sd_seen = true;
-                if let Some(span) = parsed_sheet_data {
-                    ensure_fmt!(
-                        !tag.self_closing
-                            && tag.start == span.start
-                            && span.end > tag.end
-                            && xml.get(span.start..span.end).is_some(),
-                        "{context} sheetData 범위 오류"
-                    );
-                    sc.skip_to(span.end);
-                    continue;
-                }
+                ensure_fmt!(tag.start == span.start, "{context} sheetData 범위 오류");
+                sc.skip_to(span.end);
+                continue;
             }
             if !tag.self_closing {
                 *ancestors
@@ -1500,7 +1482,7 @@ pub(super) fn validate_spreadsheet_xml_document<'xml>(
         );
         if depth == 0 {
             ensure_fmt!(
-                expected_root != "worksheet" || sd_seen,
+                parsed_sheet_data.is_none() || sd_seen,
                 "{context} sheetData 없음"
             );
             ensure_fmt!(

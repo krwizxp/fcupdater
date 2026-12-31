@@ -2,8 +2,10 @@ use super::{
     DownloadResult, HTTP_MAX_BODY_BYTES, HTTP_MAX_HEADER_BYTES, HttpResponse, RequestHeaders,
     ResponseHeaders, checked_http_buffer_len, download_error_with_source,
 };
-use crate::diagnostic::{AppError as DownloadError, ensure, fmt_err, reserve, vec_cap};
-use alloc::{string::String, vec::Vec};
+use crate::diagnostic::{
+    AppError as DownloadError, ensure, fmt_err, or_abort, reserve, retain_substr, vec_cap,
+};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::{
     array::from_fn,
     ffi::c_void,
@@ -384,10 +386,12 @@ impl Client {
                     "WinHTTP Set-Cookie header index 미진행",
                 )?;
                 while self.header_buffer.pop_if(|unit| *unit == 0).is_some() {}
-                let val = String::from_utf16(&self.header_buffer).map_err(|src| {
+                let mut val = String::from_utf16(&self.header_buffer).map_err(|src| {
                     download_error_with_source("Set-Cookie UTF-16 변환 실패", src)
                 })?;
-                headers.push_set_cookie(val.trim_ascii())?;
+                let range = or_abort(val.substr_range(val.trim_ascii()));
+                retain_substr(&mut val, range);
+                headers.push_set_cookie(Cow::Owned(val))?;
             }
             let response_body = self.read_body(&request, headers.content_length, started)?;
             Ok(HttpResponse {

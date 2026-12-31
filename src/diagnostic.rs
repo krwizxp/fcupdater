@@ -4,6 +4,7 @@ use core::{
     error::Error,
     fmt::{self, Display, Write as _},
     num::IntErrorKind,
+    range::Range,
     result::Result as CoreResult,
 };
 use std::{io::Error as IoError, path::Path, process};
@@ -163,6 +164,10 @@ pub(super) fn reserve(
     context: &'static str,
 ) -> Result<()> {
     result.map_err(|source| err_src(context, source))
+}
+pub(super) fn retain_substr(text: &mut String, range: Range<usize>) {
+    text.truncate(range.end);
+    text.replace_range(..range.start, "");
 }
 pub(super) fn str_cap(capacity: usize, context: &'static str) -> Result<String> {
     let mut value = String::new();

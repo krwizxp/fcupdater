@@ -20,7 +20,7 @@ pub(super) struct ChangeLogUpdater<'sheet, 'shared, 'data, 'source> {
     pub changes: &'data [ChangeRow<'source>],
     pub deleted: &'data [StoreRow],
     pub shared_string_table: &'shared mut SharedStringTable,
-    pub today: &'data str,
+    pub today_label: &'data str,
     pub worksheet: &'sheet mut Worksheet,
 }
 impl ChangeLogUpdater<'_, '_, '_, '_> {
@@ -29,12 +29,8 @@ impl ChangeLogUpdater<'_, '_, '_, '_> {
             self.worksheet.has_change_template(TPL_ROW, 5, LAST_COL),
             "변경내역 243행 고정 style template 없음",
         )?;
-        self.shared_string_table.set_cell(
-            self.worksheet,
-            1,
-            2,
-            &format!("현행화 일자: {}", self.today),
-        )?;
+        self.shared_string_table
+            .set_cell(self.worksheet, 1, 2, self.today_label)?;
         self.worksheet
             .clear_cells_in_rows_through_col(START_ROW, LAST_COL);
         let count = self

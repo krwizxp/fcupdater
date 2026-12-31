@@ -150,7 +150,7 @@ impl RawZipEntry {
     }
 }
 impl StreamingZipWriter<'_> {
-    fn ensure_output_limit(&self, len: usize, context: &str) -> Result<usize> {
+    fn ensure_output_limit(&self, len: usize, context: &str) -> Result<()> {
         let next = self
             .bytes_written
             .checked_add(len)
@@ -160,7 +160,7 @@ impl StreamingZipWriter<'_> {
             "xlsx 압축 크기 한도({MAX_ARCHIVE} bytes) 초과: {}",
             self.archive_path.display()
         );
-        Ok(next)
+        Ok(())
     }
     fn prepare_header_buffer(&mut self, capacity: usize, context: &'static str) -> Result<()> {
         self.header_buffer.clear();
@@ -178,11 +178,7 @@ impl StreamingZipWriter<'_> {
             );
             let uncomp_u32 = to_u32(uncomp, "ZIP 원본 크기")?;
             let local_off = to_u32(self.bytes_written, "ZIP offset")?;
-            let (comp_u32, crc32) = if let Some(raw) = part
-                .raw
-                .as_ref()
-                .filter(|entry| entry.uncompressed_len == uncomp)
-            {
+            let (comp_u32, crc32) = if let Some(raw) = part.raw.as_ref() {
                 let comp = raw.compressed.len();
                 let crc32 = raw.crc32;
                 let comp_u32 = self.write_local_header(part.name, crc32, uncomp_u32, comp)?;
@@ -270,10 +266,9 @@ impl StreamingZipWriter<'_> {
             .map_err(|src| path_err("xlsx sync 실패", self.archive_path, src))
     }
     fn write_header_buffer(&mut self, context: &str) -> Result<()> {
-        let next = self.ensure_output_limit(self.header_buffer.len(), "ZIP written bytes")?;
         IoWrite::write_all(&mut self.file, &self.header_buffer)
             .map_err(|src| path_err(context, self.archive_path, src))?;
-        self.bytes_written = next;
+        self.bytes_written = self.bytes_written.strict_add(self.header_buffer.len());
         Ok(())
     }
     fn write_local_header(
@@ -892,10 +887,7 @@ fn to_u32(value: usize, context: &str) -> Result<u32> {
 fn validate_zip_extra(extra: &[u8], entry_name: &str) -> Result<()> {
     let mut cursor = 0_usize;
     while cursor < extra.len() {
-        let hdr = extra
-            .get(cursor..)
-            .and_then(|bytes| bytes.split_first_chunk::<4>())
-            .map(|val| val.0)
+        let hdr = read_le_chunk::<4>(extra, cursor)
             .ok_or_else(|| zip_entry_err("ZIP extra header 손상", entry_name))?;
         let id = u16::from_le_bytes([hdr[0], hdr[1]]);
         let len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));

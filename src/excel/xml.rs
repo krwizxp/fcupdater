@@ -38,7 +38,6 @@ impl<'xml> XmlScanner<'xml> {
         anc_depth: usize,
         root_name: &str,
     ) -> Result<XmlElement<'xml>> {
-        ensure(anc_depth < MAX_XML_NESTING_DEPTH, "XML 중첩 깊이 초과")?;
         let body_start = opening.end.strict_add(1);
         let (body_end, end) = if opening.self_closing {
             (body_start, body_start)
@@ -222,8 +221,7 @@ impl<'xml> XmlScanner<'xml> {
             .map(Some)
     }
     pub(super) fn next_start_named(&mut self, tag_name: &str) -> Option<XmlTag<'xml>> {
-        let wanted = local_tag_name(tag_name);
-        iter::from_fn(|| self.next_tag()).find(|tag| tag.is_start && tag.local_name == wanted)
+        iter::from_fn(|| self.next_tag()).find(|tag| tag.is_start && tag.local_name == tag_name)
     }
     pub(super) fn next_tag(&mut self) -> Option<XmlTag<'xml>> {
         while let Some(rel) = self.xml.get(self.cursor..)?.find('<') {
@@ -261,7 +259,7 @@ impl<'xml> XmlScanner<'xml> {
             return Some(XmlTag {
                 end,
                 is_start,
-                local_name: local_tag_name(name),
+                local_name: name.rsplit_once(':').map_or(name, |(_, local)| local),
                 name,
                 raw: self.xml.get(start..end.strict_add(1))?,
                 self_closing: bytes.get(end.strict_sub(1)) == Some(&b'/'),
@@ -491,9 +489,6 @@ fn find_markup_end(xml: &str, start: usize, opener_len: usize, term: &str) -> Op
 }
 const fn is_xml_ws(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
-}
-fn local_tag_name(name: &str) -> &str {
-    name.rsplit_once(':').map_or(name, |(_, local)| local)
 }
 fn skip_xml_ws(bytes: &[u8], cursor: &mut usize) {
     while bytes.get(*cursor).is_some_and(|&ch| is_xml_ws(ch)) {

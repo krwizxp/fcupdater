@@ -237,14 +237,14 @@ impl UpdateRun<'_> {
         let year = yoe
             .strict_add(era.strict_mul(400))
             .strict_add(mp.div_euclid(10));
-        let today = format!("{year:04}-{month:02}-{day:02}");
+        let today_label = format!("현행화 일자: {year:04}-{month:02}-{day:02}");
         let (worksheet, shared_string_table) = book.change_log_sheet_mut();
         let cl_last = ChangeLogUpdater {
             added: &update.added,
             changes: &update.changes,
             deleted: &update.deleted,
             shared_string_table,
-            today: &today,
+            today_label: &today_label,
             worksheet,
         }
         .update()?;

@@ -1,7 +1,7 @@
 use crate::{
     diagnostic::{
         Result, add_row_offset, append_fmt, bail_fmt, ensure, err, err_src, fmt_err, or_abort,
-        push_vec, reserve, str_cap, usize_to_u32, vec_cap,
+        push_vec, reserve, retain_substr, str_cap, usize_to_u32, vec_cap,
     },
     excel::{
         self, FuelValues, SourceRecord,
@@ -700,9 +700,6 @@ impl<'source> MasterSheetUpdater<'source> {
                 next_kept = kept_iter.next();
             }
         }
-        if let Some(&(old_row, _)) = next_kept {
-            bail_fmt!("유류비 기존행 XML 없음: row={old_row}");
-        }
         if let Some(tpl) = template {
             for _ in 1..added.len() {
                 orig_rows.push(tpl.try_copy_style(COL_SORT)?);
@@ -822,8 +819,7 @@ fn trim_cow(value: Cow<'_, str>) -> Cow<'_, str> {
         Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
         Cow::Owned(mut text) => {
             let range = or_abort(text.substr_range(text.trim()));
-            text.truncate(range.end);
-            text.replace_range(..range.start, "");
+            retain_substr(&mut text, range);
             Cow::Owned(text)
         }
     }

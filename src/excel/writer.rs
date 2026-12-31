@@ -20,11 +20,7 @@ use crate::{
 };
 use alloc::{borrow::Cow, rc::Rc};
 use core::{
-    cmp::Ordering,
-    fmt::NumBuffer,
-    iter::repeat_n,
-    mem,
-    range::{Range, RangeInclusive},
+    cmp::Ordering, fmt::NumBuffer, iter::repeat_n, mem, range::RangeInclusive,
     result::Result as CoreResult,
 };
 use std::{collections::HashMap, path::Path};
@@ -215,9 +211,7 @@ impl SharedStringTable {
                     .len()
                     .strict_add(en.text.len().strict_mul(5))
                     .strict_add(9);
-                if xml.capacity().strict_sub(xml.len()) < worst {
-                    reserve_str(&mut xml, worst, "SST XML")?;
-                }
+                reserve_str(&mut xml, worst, "SST XML")?;
                 xml.push_str(open);
                 push_xml_esc(&mut xml, &en.text, false);
                 xml.push_str("</t></si>");
@@ -841,8 +835,18 @@ impl WorksheetParser<'_> {
                     } else {
                         let esc = xml_escape(&decoded, false, "formula escape")?;
                         if formula.opening.raw != "<f>" || esc.as_ref() != formula.body {
-                            cell.inner_xml =
-                                replace_f_tag(inner, formula.span, "", &esc, "formula XML")?;
+                            let (pre, suf) = (
+                                or_abort(inner.get(..formula.span.start)),
+                                or_abort(inner.get(formula.span.end..)),
+                            );
+                            let len = pre
+                                .len()
+                                .strict_add(7)
+                                .strict_add(esc.len())
+                                .strict_add(suf.len());
+                            let mut updated = str_cap(len, "formula XML")?;
+                            updated.extend([pre, "<f>", &esc, "</f>", suf]);
+                            cell.inner_xml = updated;
                         }
                     }
                 }
@@ -854,12 +858,11 @@ impl WorksheetParser<'_> {
     }
     fn scan_rows(&mut self, sc: &mut XmlScanner<'_>, sd_name: &str) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
-        let last_col = match self.sheet {
-            Sheet::ChangeLog => CL_LAST_COL,
-            Sheet::Master => MS_LAST_COL,
+        let (last_col, lc_text) = match self.sheet {
+            Sheet::ChangeLog => (CL_LAST_COL, "13"),
+            Sheet::Master => (MS_LAST_COL, "23"),
         };
-        let (mut lc_buf, mut st_buf) = (NumBuffer::new(), NumBuffer::new());
-        let lc_text = last_col.format_into(&mut lc_buf);
+        let mut st_buf = NumBuffer::new();
         let mut seen: Vec<&str> = Vec::new();
         while let Some(info) = sc.next_direct_opening_named_until("row", sd_name, "sheetData")? {
             seen.clear();
@@ -1013,46 +1016,15 @@ impl Worksheet {
                 );
                 for s_row in row..=last_row {
                     let cell = Self::get_or_create_cell_mut(&mut self.rows, col, s_row)?;
-                    ensure(!cell.inner_xml.is_empty(), "shared formula cell 본문 없음")?;
                     if s_row == row {
-                        if cell.inner_xml.starts_with("<f>") {
-                            reserve_str(
-                                &mut cell.inner_xml,
-                                reference.len(),
-                                "shared formula root",
-                            )?;
-                            cell.inner_xml.insert_str(2, &reference);
-                        } else {
-                            let formula = XmlScanner::new(&cell.inner_xml)
-                                .next_element_named("f")?
-                                .ok_or("formula 태그 없음")?;
-                            let dec = decode_xml_entities(formula.body)?;
-                            let esc = xml_escape(&dec, false, "formula")?;
-                            cell.inner_xml = replace_f_tag(
-                                &cell.inner_xml,
-                                formula.span,
-                                &reference,
-                                &esc,
-                                "formula",
-                            )?;
-                        }
+                        ensure(cell.inner_xml.starts_with("<f>"), "formula 태그 없음")?;
+                        reserve_str(&mut cell.inner_xml, reference.len(), "shared formula root")?;
+                        cell.inner_xml.insert_str(2, &reference);
                     } else {
-                        if cell.inner_xml.starts_with(follow_xml.as_str()) {
-                            continue;
-                        }
-                        let span = if cell.inner_xml.starts_with("<f/>") {
-                            (0..4).into()
-                        } else {
-                            XmlScanner::new(&cell.inner_xml)
-                                .next_element_named("f")?
-                                .map(|el| el.span)
-                                .ok_or("formula 태그 없음")?
-                        };
-                        let extra = follow_xml
-                            .len()
-                            .saturating_sub(span.end.strict_sub(span.start));
+                        ensure(cell.inner_xml.starts_with("<f/>"), "formula 태그 없음")?;
+                        let extra = follow_xml.len().saturating_sub(4);
                         reserve_str(&mut cell.inner_xml, extra, "shared formula follower")?;
-                        cell.inner_xml.replace_range(span, &follow_xml);
+                        cell.inner_xml.replace_range(0..4, &follow_xml);
                     }
                 }
                 next_si = next_si.strict_add(1);
@@ -1161,9 +1133,9 @@ impl Worksheet {
         }
     }
     fn semantic_validation(&self, sheet: Sheet, sst: &SharedStringTable) -> Result<()> {
-        let (name, layout, last_col) = match sheet {
-            Sheet::ChangeLog => (CHANGE_LOG_SHEET_NAME, CL_LAYOUT, CL_LAST_COL),
-            Sheet::Master => (MASTER_SHEET_NAME, MS_LAYOUT, MS_LAST_COL),
+        let (name, layout) = match sheet {
+            Sheet::ChangeLog => (CHANGE_LOG_SHEET_NAME, CL_LAYOUT),
+            Sheet::Master => (MASTER_SHEET_NAME, MS_LAYOUT),
         };
         let req_mask = layout
             .required_cols
@@ -1187,7 +1159,6 @@ impl Worksheet {
                 }
                 if let Some(raw_val) = simple_v(&cell.inner_xml) {
                     if row_num >= layout.data_start_row
-                        && col <= last_col
                         && !decode_xml_entities(raw_val)?.trim().is_empty()
                     {
                         last_data = Some(row_num);
@@ -1231,7 +1202,7 @@ impl Worksheet {
                         }
                     }
                     let data = row_num >= layout.data_start_row
-                        && ((col <= last_col && req_mask & 1_u32.strict_shl(col) != 0)
+                        && (req_mask & 1_u32.strict_shl(col) != 0
                             || layout.optional_zero_col == Some(col));
                     ensure_fmt!(
                         fixed || data,
@@ -1253,7 +1224,7 @@ impl Worksheet {
                         })
                         .transpose()?
                         .unwrap_or(false);
-                if row_num >= layout.data_start_row && col <= last_col && has_payload {
+                if row_num >= layout.data_start_row && has_payload {
                     last_data = Some(row_num);
                 }
             }
@@ -1447,13 +1418,11 @@ impl Worksheet {
                 }
             }
             Sheet::ChangeLog => {
-                let start = CL_LAYOUT.data_start_row;
-                let mut s_buf = NumBuffer::new();
-                let start_tx = start.format_into(&mut s_buf);
-                let end_tx = (last_data_row > start).then(|| last_data_row.format_into(&mut n_buf));
+                let end_tx = (last_data_row > CL_LAYOUT.data_start_row)
+                    .then(|| last_data_row.format_into(&mut n_buf));
                 for (col, old) in [("G", "G4:G52"), ("J", "J4:J52"), ("M", "M4:M52")] {
                     r_buf.clear();
-                    r_buf.extend([col, start_tx]);
+                    r_buf.extend([col, "4"]);
                     if let Some(end_row) = end_tx {
                         r_buf.extend([":", col, end_row]);
                     }
@@ -1886,27 +1855,6 @@ fn replace_canon(xml: &mut String, old: &str, new: &str, context: &str) -> Resul
     );
     xml.replace_range(start..end, new);
     Ok(())
-}
-fn replace_f_tag(
-    inner: &str,
-    span: Range<usize>,
-    attrs: &str,
-    esc_body: &str,
-    ctx: &'static str,
-) -> Result<String> {
-    let (pre, suf) = (
-        or_abort(inner.get(..span.start)),
-        or_abort(inner.get(span.end..)),
-    );
-    let len = pre
-        .len()
-        .strict_add(7)
-        .strict_add(attrs.len())
-        .strict_add(esc_body.len())
-        .strict_add(suf.len());
-    let mut updated = str_cap(len, ctx)?;
-    updated.extend([pre, "<f", attrs, ">", esc_body, "</f>", suf]);
-    Ok(updated)
 }
 fn reserve_str(out: &mut String, additional: usize, context: &'static str) -> Result<()> {
     reserve(out.try_reserve(additional), context)

@@ -398,7 +398,7 @@ impl InflateState<'_> {
         ensure(lit_cnt <= LIT_SYMS, "deflate HLIT 범위 오류")?;
         let dist_cnt = usize::from(self.reader.read_bits(5)?).strict_add(1);
         let cl_cnt = usize::from(self.reader.read_bits(4)?).strict_add(4);
-        let mut cl_lens = [0_u8; 19];
+        let mut cl_lens = [0_u8; CL_SYMS];
         for &sym in CL_ORDER.iter().take(cl_cnt) {
             *cl_lens
                 .get_mut(usize::from(sym))
@@ -634,24 +634,11 @@ impl DynamicFrequencies {
 }
 impl DynamicDeflatePlan {
     fn write_block(&self, tokens: &[u32], writer: &mut BitWriter<'_>) -> Result<()> {
-        for (val, bits) in [
-            (0_u16, 1_u8),
-            (2, 2),
-            (
-                or_abort(u16::try_from(self.literal_count.strict_sub(257)).ok()),
-                5,
-            ),
-            (
-                or_abort(u16::try_from(self.distance_count.strict_sub(1)).ok()),
-                5,
-            ),
-            (
-                or_abort(u16::try_from(self.code_length_count.strict_sub(4)).ok()),
-                4,
-            ),
-        ] {
-            writer.write_bits(u32::from(val), bits)?;
-        }
+        let hlit = or_abort(u32::try_from(self.literal_count.strict_sub(257)).ok());
+        let hdist = or_abort(u32::try_from(self.distance_count.strict_sub(1)).ok());
+        let hclen = or_abort(u32::try_from(self.code_length_count.strict_sub(4)).ok());
+        let header = 4_u32 | hlit.strict_shl(3) | hdist.strict_shl(8) | hclen.strict_shl(13);
+        writer.write_bits(header, 17)?;
         for &sym in CL_ORDER.iter().take(self.code_length_count) {
             writer.write_bits(
                 u32::from(at(&self.code_huffman, usize::from(sym)).to_le_bytes()[2]),
@@ -718,14 +705,11 @@ impl DeflatePlan {
             if let Some(plan) = block.0.as_ref() {
                 plan.write_block(tokens, &mut bw)?;
             } else {
-                bw.write_bits(0, 1)?;
-                bw.write_bits(1, 2)?;
+                bw.write_bits(2, 3)?;
                 write_deflate_tokens(tokens, &mut bw, None)?;
             }
         }
-        bw.write_bits(1, 1)?;
-        bw.write_bits(1, 2)?;
-        write_fixed_symbol(&mut bw, 256)?;
+        bw.write_bits(3, 10)?;
         while bw.bit_count >= 8 {
             bw.write_byte(bw.bit_buffer.to_le_bytes()[0])?;
             bw.bit_buffer >>= 8_u8;

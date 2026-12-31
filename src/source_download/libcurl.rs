@@ -3,12 +3,12 @@ use super::{
     ResponseHeaders, checked_http_buffer_len, download_error_with_source,
 };
 use crate::diagnostic::{AppError as DownloadError, fmt_err, fmt_src, or_abort, reserve};
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::{
     ffi::{CStr, c_char, c_long, c_uint, c_void},
     mem::{self, DropGuard},
     ptr::{NonNull, null_mut},
-    slice, str,
+    slice,
 };
 use std::sync::LazyLock;
 #[link(name = "curl")]
@@ -301,7 +301,7 @@ impl CurlHeaderCapture {
                         if is_cl {
                             block.headers.parse_content_length(val)
                         } else {
-                            block.headers.push_set_cookie(val)
+                            block.headers.push_set_cookie(Cow::Borrowed(val))
                         }
                     });
                 if let Err(src) = res {
