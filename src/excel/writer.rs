@@ -537,6 +537,8 @@ impl WorksheetParser<'_> {
         row: &mut Row,
     ) -> Result<()> {
         let mut next_col = 1_u32;
+        let mut number = NumBuffer::new();
+        let digits = row_num.format_into(&mut number).as_bytes();
         loop {
             let fast = (|| {
                 let rest = sc.rest();
@@ -624,8 +626,16 @@ impl WorksheetParser<'_> {
             let ref_tx = ref_val
                 .as_deref()
                 .ok_or_else(|| fmt_err!("cell ref 없음: row={row_num}"))?;
-            let (col, ref_row, _) =
-                parse_ref(ref_tx).ok_or_else(|| fmt_err!("cell ref 오류: {ref_tx}"))?;
+            let (col, ref_row) = match ref_tx.as_bytes().split_first() {
+                Some((&letter @ b'A'..=b'Z', tail)) if tail == digits => {
+                    (u32::from(letter.strict_sub(b'A')).strict_add(1), row_num)
+                }
+                _ => {
+                    let (col, parsed_row, _) =
+                        parse_ref(ref_tx).ok_or_else(|| fmt_err!("cell ref 오류: {ref_tx}"))?;
+                    (col, parsed_row)
+                }
+            };
             ensure_fmt!(
                 ref_row == row_num && col >= next_col,
                 "cell 위치/순서 오류: row={row_num}, col={col}"
@@ -956,78 +966,62 @@ impl WorksheetParser<'_> {
 }
 impl Worksheet {
     fn canonical_share_formulas(&mut self, sheet: Sheet) -> Result<()> {
-        let layout = match sheet {
-            Sheet::ChangeLog => CL_LAYOUT,
-            Sheet::Master => MS_LAYOUT,
+        let start = match sheet {
+            Sheet::ChangeLog => START_ROW,
+            Sheet::Master => DATA_START,
         };
         let mut next_si = 0_u32;
-        let col_mask = layout
-            .required_cols
-            .iter()
-            .copied()
-            .chain(layout.optional_zero_col)
-            .fold(0_u32, |mask, col| mask | 1_u32.unbounded_shl(col));
-        let mut col_state = [None; (MS_LAST_COL as usize).strict_add(1)];
         let (mut follow_xml, mut reference) = (String::new(), String::new());
-        let start_idx = layout.data_start_row.strict_sub(1) as usize;
-        for (row, r_idx) in
-            (layout.data_start_row..=row_u32(self.rows.len())).zip(start_idx..self.rows.len())
-        {
-            let cell_count = or_abort(self.rows.get(r_idx)).cells.len();
-            for c_idx in 0..cell_count {
-                let cur = or_abort(self.rows.get(r_idx).and_then(|ro| ro.cells.get(c_idx)));
-                let col = cur.col;
-                if col_mask & 1_u32.unbounded_shl(col) == 0 {
+        let mut rows = self
+            .rows
+            .get_mut(start.strict_sub(1) as usize..)
+            .unwrap_or_default();
+        for row in start..=MAX_A1_ROW {
+            let Some((current, remaining)) = rows.split_first_mut() else {
+                break;
+            };
+            rows = remaining;
+            for cell in &mut current.cells {
+                if !cell.inner_xml.starts_with("<f>") {
                     continue;
                 }
-                let state = or_abort(col_state.get_mut(col as usize));
-                let prev = *state;
-                if prev.is_some_and(|(last, _)| row <= last) || !has_formula_xml(&cur.inner_xml)? {
-                    continue;
-                }
-                let gap = prev.is_some_and(|(last, was_gap)| was_gap || row > last.strict_add(1));
-                let max_last = row
-                    .strict_add((if gap { SF_GAP_GROUP } else { SF_GROUP }).strict_sub(1))
-                    .min(MAX_A1_ROW);
-                let mut last_row = row;
-                while last_row < max_last
-                    && self
-                        .cell_at(col, last_row.strict_add(1))
-                        .map_or(Ok(false), |cand| has_formula_xml(&cand.inner_xml))?
-                {
-                    last_row = last_row.strict_add(1);
-                }
-                *state = Some((last_row, gap));
-                if last_row.strict_sub(row).strict_add(1) < MIN_SF_CELLS {
-                    continue;
-                }
-                let col_name = column_name(col)?;
-                reference.clear();
-                append_fmt(
-                    &mut reference,
-                    format_args!(
-                        " t=\"shared\" ref=\"{col_name}{row}:{col_name}{last_row}\" si=\"{next_si}\""
-                    ),
-                );
-                follow_xml.clear();
-                append_fmt(
-                    &mut follow_xml,
-                    format_args!("<f t=\"shared\" si=\"{next_si}\"/>"),
-                );
-                for s_row in row..=last_row {
-                    let cell = Self::get_or_create_cell_mut(&mut self.rows, col, s_row)?;
-                    if s_row == row {
-                        ensure(cell.inner_xml.starts_with("<f>"), "formula 태그 없음")?;
-                        reserve_str(&mut cell.inner_xml, reference.len(), "shared formula root")?;
-                        cell.inner_xml.insert_str(2, &reference);
-                    } else {
-                        ensure(cell.inner_xml.starts_with("<f/>"), "formula 태그 없음")?;
-                        let extra = follow_xml.len().saturating_sub(4);
-                        reserve_str(&mut cell.inner_xml, extra, "shared formula follower")?;
-                        cell.inner_xml.replace_range(0..4, &follow_xml);
+                let mut last = row;
+                for next in rows.iter_mut().take(SF_GROUP.strict_sub(1) as usize) {
+                    let Ok(idx) = next.cell_slot(cell.col) else {
+                        break;
+                    };
+                    let follower = &mut or_abort(next.cells.get_mut(idx)).inner_xml;
+                    if !follower.starts_with("<f/>") {
+                        break;
                     }
+                    if last == row {
+                        follow_xml.clear();
+                        append_fmt(
+                            &mut follow_xml,
+                            format_args!("<f t=\"shared\" si=\"{next_si}\"/>"),
+                        );
+                    }
+                    reserve_str(
+                        follower,
+                        follow_xml.len().strict_sub(4),
+                        "shared formula follower",
+                    )?;
+                    follower.replace_range(..4, &follow_xml);
+                    last = last.strict_add(1);
                 }
-                next_si = next_si.strict_add(1);
+                if last != row {
+                    let col = column_name(cell.col)?;
+                    reference.clear();
+                    append_fmt(
+                        &mut reference,
+                        format_args!(
+                            " t=\"shared\" ref=\"{col}{row}:{col}{last}\" si=\"{next_si}\""
+                        ),
+                    );
+                    reserve_str(&mut cell.inner_xml, reference.len(), "shared formula root")?;
+                    cell.inner_xml.insert_str(2, &reference);
+                    next_si = next_si.strict_add(1);
+                }
             }
         }
         Ok(())
@@ -1117,8 +1111,20 @@ impl Worksheet {
             })
     }
     pub(crate) fn has_formula_at(&self, col: u32, row: u32) -> Result<bool> {
-        self.cell_at(col, row)
-            .map_or(Ok(false), |cell| has_formula_xml(&cell.inner_xml))
+        let Some(cell) = self.cell_at(col, row) else {
+            return Ok(false);
+        };
+        let inner = cell.inner_xml.as_str();
+        if inner.starts_with("<f/>")
+            || inner.starts_with("<f>")
+            || simple_shared_follower(inner).is_some()
+        {
+            return Ok(true);
+        }
+        if simple_v(inner).is_some() {
+            return Ok(false);
+        }
+        Ok(extract_first_tag_text(inner, "f")?.is_some())
     }
     pub(crate) fn replace_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
@@ -1707,18 +1713,6 @@ fn has_edge_ws(text: &str) -> bool {
     text.chars().next().is_some_and(char::is_whitespace)
         || text.chars().next_back().is_some_and(char::is_whitespace)
 }
-fn has_formula_xml(inner: &str) -> Result<bool> {
-    if inner.starts_with("<f/>")
-        || inner.starts_with("<f>")
-        || simple_shared_follower(inner).is_some()
-    {
-        return Ok(true);
-    }
-    if simple_v(inner).is_some() {
-        return Ok(false);
-    }
-    Ok(extract_first_tag_text(inner, "f")?.is_some())
-}
 pub(crate) const fn is_shared_formula_follower(offset: usize, total: usize) -> bool {
     let group = SF_GROUP as usize;
     let off = offset.rem_euclid(group);
@@ -1866,18 +1860,11 @@ fn row_u32(len: usize) -> u32 {
     or_abort(u32::try_from(len).ok())
 }
 fn scan_quoted_ascii(text: &str) -> Option<(&str, &str)> {
-    let bytes = text.as_bytes();
-    let end = bytes.iter().position(|&byte| byte == b'"')?;
-    bytes
-        .get(..end)?
-        .iter()
-        .all(|&byte| (0x20..=0x7E).contains(&byte) && !matches!(byte, b'&' | b'<' | b'>' | b'\''))
-        .then(|| {
-            (
-                or_abort(text.get(..end)),
-                or_abort(text.get(end.strict_add(1)..)),
-            )
-        })
+    let end = text.bytes().position(|byte| {
+        !(0x20..=0x7E).contains(&byte) || matches!(byte, b'"' | b'&' | b'<' | b'>' | b'\'')
+    })?;
+    let (value, tail) = text.split_at_checked(end)?;
+    Some((value, tail.strip_prefix('"')?))
 }
 fn shared_formula_prefix(inner: &str) -> Option<(&str, &str)> {
     let rest = inner.strip_prefix("<f t=\"shared\" si=\"")?;
